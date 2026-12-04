@@ -249,23 +249,25 @@ def run_bot():
         trading_client.submit_order(order_data)
         executed_trades.append(f"BUY {qty} {sym} @ ${limit_price:.2f}")
 
-    # 6. Log Performance & Send Daily Discord Scorecard
+      # 6. Log Performance & Send Daily Discord Scorecard
     active_list = [s for s, w in target_weights.items() if w > 0]
     active_str = " + ".join(active_list) if active_list else "100% Cash"
     stats = log_performance(equity, cash, voo_now, active_str)
 
-sat_summary = ", ".join([f"{s} ({m*100:+.1f}%)" for s, m in selected_satellites]) or "None (Cash)"
-trades_summary = "\n".join([f"  • {t}" for t in executed_trades]) if executed_trades else "  • No trades needed (within 2% drift)"
-scorecard = (
-f"📊 DAILY CORE-SATELLITE SCORECARD\n"
-f"• Equity: ${equity:,.2f} ({stats['Daily_Return_Pct']} today | {stats['Total_Return_Pct']} total)\n"
-f"• Benchmark (VOO): {stats['VOO_Return_Pct']} | Alpha: {stats['Alpha_vs_VOO_Pct']}\n"
-f"• Core (VOO 70%): {'ACTIVE' if target_weights[CORE_SYMBOL] > 0 else 'CASH (Below 200 SMA)'}\n"
-f"• Top Satellites (30%): {sat_summary}\n"
-f"• Orders Sent:\n{trades_summary}"
-)
-print(scorecard)
-send_discord(scorecard)
+    sat_summary = ", ".join([f"{s} ({m*100:+.1f}%)" for s, m in selected_satellites]) or "None (Cash)"
+    trades_summary = "\n".join([f"  • {t}" for t in executed_trades]) if executed_trades else "  • No trades needed (within 2% drift)"
+
+    scorecard = (
+        f"📊 **DAILY CORE-SATELLITE SCORECARD**\n"
+        f"• **Equity:** `${equity:,.2f}` (`{stats['Daily_Return_Pct']}` today | `{stats['Total_Return_Pct']}` total)\n"
+        f"• **Benchmark (`VOO`):** `{stats['VOO_Return_Pct']}` | **Alpha:** `{stats['Alpha_vs_VOO_Pct']}`\n"
+        f"• **Core (`VOO` 70%):** `{'ACTIVE' if target_weights[CORE_SYMBOL] > 0 else 'CASH (Below 200 SMA)'}`\n"
+        f"• **Top Satellites (30%):** `{sat_summary}`\n"
+        f"• **Orders Sent:**\n{trades_summary}"
+    )
+    print(scorecard)
+    send_discord(scorecard)
+
 
 if __name__ == "__main__":
     try:
