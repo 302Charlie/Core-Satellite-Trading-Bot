@@ -1,4 +1,5 @@
 import os
+import csv
 import math
 import requests
 from datetime import datetime, timedelta
@@ -28,6 +29,7 @@ SMA_WINDOW = 200                 # 200-day trend filter
 MOMENTUM_WINDOW = 63             # ~3-month (63 trading days) momentum lookback
 REBALANCE_DRIFT_THRESHOLD = 0.02 # 2% drift tolerance before trading
 LIMIT_BUFFER = 0.002             # 0.2% limit buffer for reliable fills
+LOG_FILE = "performance_log.csv"
 
 
 def send_discord(message: str):
@@ -43,7 +45,7 @@ def send_discord(message: str):
 
 
 def get_historical_closes(data_client: StockHistoricalDataClient, symbols: list) -> dict:
-    """Fetches ~320 calendar days of daily bars using the free IEX feed."""
+    """Fetches ~340 calendar days of daily bars using the free IEX feed."""
     start_date = datetime.now() - timedelta(days=340)
     request_params = StockBarsRequest(
         symbol_or_symbols=symbols,
@@ -71,6 +73,56 @@ def get_latest_mid_price(data_client: StockHistoricalDataClient, symbol: str) ->
     return round(q.ask_price or q.bid_price, 2)
 
 
+def log_performance(equity: float, cash: float, voo_price: float, active_holdings: str) -> dict:
+    """Appends daily equity and benchmark comparison to performance_log.csv."""
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    rows = []
+
+    if os.path.exists(LOG_FILE):
+        with open(LOG_FILE, mode="r", newline="") as f:
+            reader = csv.DictReader(f)
+            rows = [r for r in reader if r.get("Date") != today_str]
+
+    if rows:
+        start_equity = float(rows[0]["Portfolio_Equity"])
+        start_voo = float(rows[0]["VOO_Price"])
+        prev_equity = float(rows[-1]["Portfolio_Equity"])
+    else:
+        start_equity = equity
+        start_voo = voo_price
+        prev_equity = equity
+
+    daily_ret = ((equity - prev_equity) / prev_equity * 100) if prev_equity > 0 else 0.0
+    total_ret = ((equity - start_equity) / start_equity * 100) if start_equity > 0 else 0.0
+    voo_ret = ((voo_price - start_voo) / start_voo * 100) if start_voo > 0 else 0.0
+    alpha = total_ret - voo_ret
+
+    new_row = {
+        "Date": today_str,
+        "Portfolio_Equity": f"{equity:.2f}",
+        "Cash": f"{cash:.2f}",
+        "Daily_Return_Pct": f"{daily_ret:+.2f}%",
+        "Total_Return_Pct": f"{total_ret:+.2f}%",
+        "VOO_Price": f"{voo_price:.2f}",
+        "VOO_Return_Pct": f"{voo_ret:+.2f}%",
+        "Alpha_vs_VOO_Pct": f"{alpha:+.2f}%",
+        "Target_Holdings": active_holdings
+    }
+    rows.append(new_row)
+
+    fieldnames = [
+        "Date", "Portfolio_Equity", "Cash", "Daily_Return_Pct",
+        "Total_Return_Pct", "VOO_Price", "VOO_Return_Pct",
+        "Alpha_vs_VOO_Pct", "Target_Holdings"
+    ]
+    with open(LOG_FILE, mode="w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+
+    return new_row
+
+
 def run_bot():
     if not API_KEY or not SECRET_KEY:
         raise ValueError("Missing ALPACA_API_KEY or ALPACA_SECRET_KEY in environment variables.")
@@ -78,18 +130,21 @@ def run_bot():
     trading_client = TradingClient(API_KEY, SECRET_KEY, paper=True)
     data_client = StockHistoricalDataClient(API_KEY, SECRET_KEY)
 
-    # 1. Check Market Clock
+    # 1. Check Market Clock & Account
     clock = trading_client.get_clock()
     account = trading_client.get_account()
     equity = float(account.equity)
     cash = float(account.cash)
+    voo_now = get_latest_mid_price(data_client, CORE_SYMBOL)
 
     if not clock.is_open:
+        stats = log_performance(equity, cash, voo_now, "Market Closed (Snapshot)")
         msg = (
             f"⏸️ **CORE-SATELLITE BOT — MARKET CLOSED**\n"
-            f"• **Portfolio Equity:** `${equity:,.2f}` | **Cash:** `${cash:,.2f}`\n"
+            f"• **Portfolio Equity:** `${equity:,.2f}` (`{stats['Total_Return_Pct']}` total | `{stats['Alpha_vs_VOO_Pct']}` vs VOO)\n"
+            f"• **Cash:** `${cash:,.2f}` | **VOO Price:** `${voo_now:.2f}`\n"
             f"• **Next Market Open:** `{clock.next_open.strftime('%Y-%m-%d %I:%M %p %Z')}`\n"
-            f"• Cloud connection & Discord webhook verified!"
+            f"• Saved snapshot to `{LOG_FILE}`!"
         )
         print(msg)
         send_discord(msg)
@@ -156,10 +211,9 @@ def run_bot():
         if price <= 0:
             continue
 
-        if diff_dollars < -10:  # Sell excess
+        if diff_dollars < -10:
             qty = math.floor(abs(diff_dollars) / price)
             if target_weights[sym] == 0.0:
-                # Liquidate entire position if signal turned off
                 for pos in positions:
                     if pos.symbol == sym:
                         qty = int(float(pos.qty))
@@ -167,7 +221,7 @@ def run_bot():
                 limit_price = round(price * (1 - LIMIT_BUFFER), 2)
                 sell_orders.append((sym, qty, limit_price))
 
-        elif diff_dollars > 10:  # Buy underweight
+        elif diff_dollars > 10:
             qty = math.floor(diff_dollars / price)
             if qty >= 1:
                 limit_price = round(price * (1 + LIMIT_BUFFER), 2)
@@ -195,25 +249,8 @@ def run_bot():
         trading_client.submit_order(order_data)
         executed_trades.append(f"BUY {qty} {sym} @ ${limit_price:.2f}")
 
-    # 6. Send Daily Discord Scorecard
-    sat_summary = ", ".join([f"{s} ({m*100:+.1f}%)" for s, m in selected_satellites]) or "None (Cash)"
-    trades_summary = "\n".join([f"  • {t}" for t in executed_trades]) if executed_trades else "  • No trades needed (within 2% drift)"
+    # 6. Log Performance & Send Daily Discord Scorecard
+    active_list = [s for s, w in target_weights.items() if w > 0]
+    active_str = " + ".join(active_list) if active_list else "100% Cash"
+    stats = log_performance(equity, cash, voo_now, active_str)
 
-    scorecard = (
-        f"📊 **DAILY CORE-SATELLITE SCORECARD**\n"
-        f"• **Equity:** `${equity:,.2f}` | **Cash:** `${cash:,.2f}`\n"
-        f"• **Core (`VOO` 70%):** `{'ACTIVE' if target_weights[CORE_SYMBOL] > 0 else 'CASH (Below 200 SMA)'}`\n"
-        f"• **Top Satellites (30%):** `{sat_summary}`\n"
-        f"• **Orders Sent:**\n{trades_summary}"
-    )
-    print(scorecard)
-    send_discord(scorecard)
-
-
-if __name__ == "__main__":
-    try:
-        run_bot()
-    except Exception as e:
-        error_msg = f"🚨 **QUANT BOT ERROR:** `{e}`"
-        print(error_msg)
-        send_discord(error_msg)
