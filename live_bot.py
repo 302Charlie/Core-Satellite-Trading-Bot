@@ -266,10 +266,11 @@ f"• Orders Sent:\n{trades_summary}"
 )
 print(scorecard)
 send_discord(scorecard)
-if name == "main":
-try:
-run_bot()
-except Exception as e:
-error_msg = f"🚨 QUANT BOT ERROR: {e}"
-print(error_msg)
-send_discord(error_msg)
+
+if __name__ == "__main__":
+    try:
+        run_bot()
+    except Exception as e:
+        error_msg = f"🚨 **QUANT BOT ERROR:** `{e}`"
+        print(error_msg)
+        send_discord(error_msg)
