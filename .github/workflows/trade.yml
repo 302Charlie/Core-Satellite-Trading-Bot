@@ -2,9 +2,16 @@ name: Daily Core-Satellite Bot
 
 on:
   schedule:
-    # Runs at 3:45 PM EST (20:45 UTC) Monday through Friday
-    - cron: '45 20 * * 1-5'
-  workflow_dispatch: # Lets you click "Run workflow" manually anytime to test!
+    # 9:30 AM and 9:45 AM EST (14:30 and 14:45 UTC)
+    - cron: '30,45 14 * * 1-5'
+    # Every 15 minutes from 10:00 AM to 3:45 PM EST (15:00 to 20:45 UTC)
+    - cron: '*/15 15-20 * * 1-5'
+    # Final check at 4:00 PM EST (21:00 UTC)
+    - cron: '0 21 * * 1-5'
+  workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   run-bot:
@@ -27,3 +34,12 @@ jobs:
           ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
         run: python live_bot.py
+
+      - name: Save performance_log.csv to GitHub
+        run: |
+          if [ -f performance_log.csv ]; then
+            git config user.name "Quant Bot"
+            git config user.email "bot@https://github.com"
+            git add performance_log.csv
+            git diff --staged --quiet || (git commit -m "Log daily performance" && git push)
+          fi
