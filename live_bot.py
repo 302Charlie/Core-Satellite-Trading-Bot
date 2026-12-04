@@ -66,7 +66,7 @@ def get_historical_closes(data_client: StockHistoricalDataClient, symbols: list)
 def get_latest_mid_price(data_client: StockHistoricalDataClient, symbol: str) -> float:
     """Gets latest bid/ask midpoint (or fallback price) from IEX feed."""
     quote_req = StockLatestQuoteRequest(symbol_or_symbols=[symbol], feed=DataFeed.IEX)
-    quotes = data_client.get_latest_quote(quote_req)
+    quotes = data_client.get_stock_latest_quote(quote_req)
     q = quotes[symbol]
     if q.bid_price > 0 and q.ask_price > 0:
         return round((q.bid_price + q.ask_price) / 2, 2)
