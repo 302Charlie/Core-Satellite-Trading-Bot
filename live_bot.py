@@ -265,8 +265,10 @@ def run_bot():
         f"• **Top Satellites (30%):** `{sat_summary}`\n"
         f"• **Orders Sent:**\n{trades_summary}"
     )
-    print(scorecard)
-    send_discord(scorecard)
+        print(scorecard)
+    current_utc_hour = datetime.utcnow().hour
+    if executed_trades or current_utc_hour >= 20:
+        send_discord(scorecard)
 
 
 if __name__ == "__main__":
