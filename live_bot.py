@@ -13,9 +13,9 @@ from alpaca.data.enums import DataFeed
 # ==========================================
 # 1. CLOUD SECRETS & CONFIGURATION
 # ==========================================
-API_KEY = os.environ.get("PKFQBRSTRKPBHBJINJJ3ND72N3")
-SECRET_KEY = os.environ.get("8X4RwFfN2x5QcAoj4C92netWrWGc4R4B5uDT58R1tYXR")
-DISCORD_WEBHOOK_URL = os.environ.get("https://discord.com/api/webhooks/1578163048898891877/K1WSW4e-xXeIILj2YcL2FO3K44ZQN6nYt7wJqopqXkqpk-afrmElz2Uve_Q-QC59qOaO")
+API_KEY = os.environ.get("ALPACA_API_KEY")
+SECRET_KEY = os.environ.get("ALPACA_SECRET_KEY")
+DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL")
 
 CORE_SYMBOL = "VOO"
 SATELLITE_SYMBOLS = ["NVDA", "MSFT", "AAPL", "GOOGL", "AMZN", "META", "AVGO"]
