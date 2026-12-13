@@ -1,6 +1,6 @@
 Core-Satellite-Trading-Bot
 
-I built this automated paper-trading bot in Python to learn how quantitative investing, cloud automation, and real-time data pipelines work in practice. Instead of relying on gut feelings or teying to day-trade headlines, the bot follows a rule based Cor-Satellite strategy on Alpaca Markets.
+I built this automated paper-trading bot in Python to learn how quantitative investing, cloud automation, and real-time data pipelines work in practice. Instead of relying on gut feelings or trying to day-trade headlines, the bot follows a rule based Core-Satellite strategy on Alpaca Markets.
 
 How the Strategy Works:
 70% of the portfolio sits in a Core index fund (VOO) as long as the S&P 500 stays above its 200-day moving average. When the market enters a downtrend below that average, the bot shifts that 70% into short-term Treasury bills (SHV) to protect capital.
