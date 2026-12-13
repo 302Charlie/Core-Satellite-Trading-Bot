@@ -1,14 +1,19 @@
+import os
+import json
+import requests
 import yfinance as yf
 import pandas as pd
 import numpy as np
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 
 # ==========================================
 # v4.0 OPTION A BACKTEST: ALL-WEATHER CORE
-# Compares v3.0 (SHV-only defense) vs.
-# v4.0 (Dynamic GLD + TLT + SHV defense)
+# Posts scorecard & chart to #backtest-lab
 # ==========================================
 
-START_DATE = "2018-06-01"  # Extra buffer for 200-day SMA warm-up
+START_DATE = "2018-06-01"
 EVAL_START = "2019-01-01"
 INITIAL_CAPITAL = 100000.0
 TX_COST = 0.0005  # 5 bps slippage + spread per turnover
@@ -38,7 +43,6 @@ def run_strategy(prices, use_all_weather=False):
     equity_curve = []
     current_weights = {t: 0.0 for t in ALL_TICKERS}
 
-    # Weekly rebalance on Fridays (weekday == 4) to match live bot cadence
     for i, date in enumerate(eval_dates):
         if i > 0:
             daily_ret = sum(
@@ -55,11 +59,8 @@ def run_strategy(prices, use_all_weather=False):
                 target_weights[CORE_RISK_ON] = 0.70
             else:
                 if not use_all_weather:
-                    # v3.0 Baseline: 100% of defensive core goes to SHV
                     target_weights["SHV"] = 0.70
                 else:
-                    # v4.0 All-Weather: Rank SHV, GLD, TLT by 60-day momentum
-                    # Require asset to be above its own 50-day SMA (or fall back to SHV)
                     valid_havens = []
                     for h in SAFE_HAVENS:
                         if h == "SHV":
@@ -70,8 +71,7 @@ def run_strategy(prices, use_all_weather=False):
                     best_haven = valid_havens[0][1]
                     target_weights[best_haven] = 0.70
 
-            # 2. SATELLITE ALLOCATION (30%) - Top 3 Momentum + Inverse Volatility
-            # Scaled down by 50% in bear regimes (matching v3.0 defensive posture)
+            # 2. SATELLITE ALLOCATION (30%)
             sat_budget = 0.30 if voo_bull else 0.15
             unused_sat = 0.30 - sat_budget
 
@@ -93,14 +93,12 @@ def run_strategy(prices, use_all_weather=False):
             else:
                 unused_sat += sat_budget
 
-            # Park any unused satellite budget into the active defensive asset
             if unused_sat > 0:
                 if use_all_weather and not voo_bull:
                     target_weights[best_haven] += unused_sat
                 else:
                     target_weights["SHV"] += unused_sat
 
-            # Apply transaction costs on turnover
             turnover = sum(
                 abs(target_weights[t] - current_weights[t]) for t in ALL_TICKERS
             )
@@ -109,8 +107,7 @@ def run_strategy(prices, use_all_weather=False):
 
         equity_curve.append((date, portfolio_val))
 
-    df_eq = pd.DataFrame(equity_curve, columns=["Date", "Equity"]).set_index("Date")
-    return df_eq
+    return pd.DataFrame(equity_curve, columns=["Date", "Equity"]).set_index("Date")
 
 
 def compute_metrics(df_eq):
@@ -122,23 +119,88 @@ def compute_metrics(df_eq):
     max_dd = ((df_eq["Equity"] - rolling_max) / rolling_max).min()
     final_val = df_eq["Equity"].iloc[-1]
     return {
-        "Final Value": f"${final_val:,.2f}",
-        "CAGR": f"{cagr * 100:.2f}%",
-        "Sharpe Ratio": f"{sharpe:.2f}",
-        "Max Drawdown": f"{max_dd * 100:.2f}%",
+        "final": final_val,
+        "cagr": cagr * 100,
+        "sharpe": sharpe,
+        "max_dd": max_dd * 100,
     }
+
+
+def save_chart(eq_v3, eq_v4, filename="v4_backtest_chart.png"):
+    plt.style.use("dark_background")
+    fig, ax = plt.subplots(figsize=(10, 5))
+    ax.plot(eq_v3.index, eq_v3["Equity"], label="v3.0 (SHV Defense)", color="#8892b0", linewidth=1.8)
+    ax.plot(eq_v4.index, eq_v4["Equity"], label="v4.0 (GLD + TLT + SHV)", color="#00e676", linewidth=2.2)
+    ax.set_title("Core-Satellite Backtest: v3.0 vs. v4.0 All-Weather Core (2019–2026)", fontsize=13, fontweight="bold")
+    ax.set_ylabel("Portfolio Value ($)")
+    ax.grid(True, alpha=0.2)
+    ax.legend(loc="upper left")
+    plt.tight_layout()
+    plt.savefig(filename, dpi=150)
+    plt.close()
+
+
+def send_to_discord(m_v3, m_v4, chart_path="v4_backtest_chart.png"):
+    webhook_url = os.environ.get("DISCORD_WEBHOOK_URL")
+    if not webhook_url:
+        print("DISCORD_WEBHOOK_URL not set; skipping Discord notification.")
+        return
+
+    v4_wins = m_v4["sharpe"] >= m_v3["sharpe"] and m_v4["cagr"] >= m_v3["cagr"]
+    color = 0x00E676 if v4_wins else 0xFFA726
+    verdict = "PROMOTE v4.0 TO LIVE BOT" if v4_wins else "KEEP v3.0 (MIXED RESULTS)"
+
+    embed = {
+        "title": "🧪 Backtest Lab: v3.0 vs. v4.0 All-Weather Core",
+        "description": f"**Verdict:** `{verdict}`\nPeriod: **2019–2026** | Starting Capital: **$100,000**",
+        "color": color,
+        "fields": [
+            {
+                "name": "🛡️ v3.0 Baseline (SHV Defense)",
+                "value": (
+                    f"• **Final Value:** `${m_v3['final']:,.2f}`\n"
+                    f"• **CAGR:** `{m_v3['cagr']:.2f}%`\n"
+                    f"• **Sharpe Ratio:** `{m_v3['sharpe']:.2f}`\n"
+                    f"• **Max Drawdown:** `{m_v3['max_dd']:.2f}%`"
+                ),
+                "inline": True,
+            },
+            {
+                "name": "🚀 v4.0 All-Weather (GLD+TLT+SHV)",
+                "value": (
+                    f"• **Final Value:** `${m_v4['final']:,.2f}`\n"
+                    f"• **CAGR:** `{m_v4['cagr']:.2f}%`\n"
+                    f"• **Sharpe Ratio:** `{m_v4['sharpe']:.2f}`\n"
+                    f"• **Max Drawdown:** `{m_v4['max_dd']:.2f}%`"
+                ),
+                "inline": True,
+            },
+        ],
+        "image": {"url": f"attachment://{chart_path}"},
+    }
+
+    with open(chart_path, "rb") as f:
+        payload = {"embeds": [embed]}
+        files = {
+            "payload_json": (None, json.dumps(payload), "application/json"),
+            "file": (chart_path, f, "image/png"),
+        }
+        resp = requests.post(webhook_url, files=files)
+        print(f"Discord response status: {resp.status_code}")
 
 
 if __name__ == "__main__":
     prices = fetch_data()
-
     eq_v3 = run_strategy(prices, use_all_weather=False)
     eq_v4 = run_strategy(prices, use_all_weather=True)
 
     m_v3 = compute_metrics(eq_v3)
     m_v4 = compute_metrics(eq_v4)
 
-    summary = pd.DataFrame([m_v3, m_v4], index=["v3.0 (SHV Defense)", "v4.0 (GLD+TLT+SHV)"])
     print("\n================ BACKTEST RESULTS (2019-2026) ================")
-    print(summary.to_string())
+    print(f"v3.0 -> Final: ${m_v3['final']:,.2f} | CAGR: {m_v3['cagr']:.2f}% | Sharpe: {m_v3['sharpe']:.2f} | MaxDD: {m_v3['max_dd']:.2f}%")
+    print(f"v4.0 -> Final: ${m_v4['final']:,.2f} | CAGR: {m_v4['cagr']:.2f}% | Sharpe: {m_v4['sharpe']:.2f} | MaxDD: {m_v4['max_dd']:.2f}%")
     print("==============================================================\n")
+
+    save_chart(eq_v3, eq_v4)
+    send_to_discord(m_v3, m_v4)
