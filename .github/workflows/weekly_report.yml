@@ -1,0 +1,27 @@
+name: Friday Weekly Report Card
+
+on:
+  schedule:
+    # Every Friday at 4:15 PM EST (21:15 UTC)
+    - cron: '15 21 * * 5'
+  workflow_dispatch:
+
+jobs:
+  weekly-report:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install chart library
+        run: pip install matplotlib requests
+
+      - name: Run weekly_report.py
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: python weekly_report.py
