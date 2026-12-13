@@ -17,11 +17,9 @@ jobs:
           python-version: '3.11'
 
       - name: Install dependencies
-        run: pip install yfinance pandas numpy matplotlib
-
-      - name: Run v3.0 Historical Backtest
-        run: python backtest.py
+        run: pip install yfinance pandas numpy matplotlib requests
 
       - name: Run v4.0 All-Weather Backtest
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_BACKTEST_WEBHOOK }}
         run: python v4_backtest.py
-
