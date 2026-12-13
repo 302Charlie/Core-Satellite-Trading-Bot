@@ -12,25 +12,28 @@ from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 from alpaca.data.enums import DataFeed
 
 # ==========================================
-# 1. CLOUD SECRETS & CONFIGURATION
+# 1. CLOUD SECRETS & v2.0 CONFIGURATION
 # ==========================================
 API_KEY = os.environ.get("ALPACA_API_KEY")
 SECRET_KEY = os.environ.get("ALPACA_SECRET_KEY")
 DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL")
 
 CORE_SYMBOL = "VOO"
+SAFE_HAVEN_SYMBOL = "SHV"        # Short Treasury ETF when VOO < 200 SMA
 SATELLITE_SYMBOLS = ["NVDA", "MSFT", "AAPL", "GOOGL", "AMZN", "META", "AVGO"]
-ALL_SYMBOLS = [CORE_SYMBOL] + SATELLITE_SYMBOLS
+ALL_SYMBOLS = [CORE_SYMBOL, SAFE_HAVEN_SYMBOL] + SATELLITE_SYMBOLS
 
-CORE_TARGET_WEIGHT = 0.70        # 70% Core (VOO)
-SATELLITE_TOTAL_WEIGHT = 0.30    # 30% Satellite (Momentum Tech)
-TOP_N_SATELLITES = 3             # Hold top 3 momentum stocks (10% each)
+CORE_TARGET_WEIGHT = 0.70        # 70% Core (VOO or SHV)
+SATELLITE_TOTAL_WEIGHT = 0.30    # 30% Satellite (Momentum-Weighted Tech)
+TOP_N_SATELLITES = 3             # Hold top 3 momentum stocks
 SMA_WINDOW = 200                 # 200-day trend filter
-MOMENTUM_WINDOW = 63             # ~3-month (63 trading days) momentum lookback
-REBALANCE_DRIFT_THRESHOLD = 0.02 # 2% drift tolerance before trading
+MOMENTUM_WINDOW = 63             # ~3-month momentum lookback
+ATR_WINDOW = 14                  # 14-day volatility window
+ATR_STOP_MULTIPLIER = 2.5        # Trailing stop = 2.5x ATR below 14-day high
+REBALANCE_DRIFT_THRESHOLD = 0.02 # 2% drift tolerance before rebalancing
 LIMIT_BUFFER = 0.002             # 0.2% limit buffer for reliable fills
 RSI_PERIOD = 14                  # 14-bar (15-minute) intraday RSI
-RSI_BUY_MAX = 70.0               # Skip new buys if 15m RSI > 70 (overbought)
+RSI_BUY_MAX = 70.0               # Pause new buys if 15m RSI > 70
 VWAP_BUFFER = 1.005              # Only buy intraday if price <= VWAP * 1.005
 LOG_FILE = "performance_log.csv"
 
@@ -47,8 +50,8 @@ def send_discord(message: str):
         print(f"Discord delivery failed: {err}")
 
 
-def get_historical_closes(data_client: StockHistoricalDataClient, symbols: list) -> dict:
-    """Fetches ~340 calendar days of daily bars using the free IEX feed."""
+def get_historical_bars(data_client: StockHistoricalDataClient, symbols: list) -> dict:
+    """Fetches ~340 calendar days of daily OHLC bars using the free IEX feed."""
     start_date = datetime.now(timezone.utc) - timedelta(days=340)
     request_params = StockBarsRequest(
         symbol_or_symbols=symbols,
@@ -57,13 +60,24 @@ def get_historical_closes(data_client: StockHistoricalDataClient, symbols: list)
         feed=DataFeed.IEX
     )
     bars = data_client.get_stock_bars(request_params)
-    closes = {}
-    for sym in symbols:
-        if sym in bars.data and len(bars.data[sym]) > 0:
-            closes[sym] = [bar.close for bar in bars.data[sym]]
-        else:
-            closes[sym] = []
-    return closes
+    return {sym: list(bars.data.get(sym, [])) for sym in symbols}
+
+
+def compute_atr_stop(daily_bars: list) -> float:
+    """Computes trailing stop price = 14-day High - (2.5 * 14-day ATR)."""
+    if len(daily_bars) < ATR_WINDOW + 1:
+        return 0.0
+    recent = daily_bars[-(ATR_WINDOW + 1):]
+    true_ranges = []
+    for i in range(1, len(recent)):
+        high = recent[i].high
+        low = recent[i].low
+        prev_close = recent[i - 1].close
+        tr = max(high - low, abs(high - prev_close), abs(low - prev_close))
+        true_ranges.append(tr)
+    atr = sum(true_ranges) / ATR_WINDOW
+    peak_high = max(b.high for b in recent[1:])
+    return round(peak_high - (ATR_STOP_MULTIPLIER * atr), 2)
 
 
 def get_intraday_indicators(data_client: StockHistoricalDataClient, symbols: list) -> dict:
@@ -86,22 +100,14 @@ def get_intraday_indicators(data_client: StockHistoricalDataClient, symbols: lis
             indicators[sym] = {"rsi": 50.0, "vwap": None}
             continue
 
-        # 1. Calculate 14-period RSI on 15-min closes
         closes = [b.close for b in sym_bars[-(RSI_PERIOD + 1):]]
-        gains, losses = [], []
-        for i in range(1, len(closes)):
-            diff = closes[i] - closes[i - 1]
-            gains.append(max(diff, 0.0))
-            losses.append(max(-diff, 0.0))
+        gains = [max(closes[i] - closes[i - 1], 0.0) for i in range(1, len(closes))]
+        losses = [max(closes[i - 1] - closes[i], 0.0) for i in range(1, len(closes))]
 
         avg_gain = sum(gains) / RSI_PERIOD
         avg_loss = sum(losses) / RSI_PERIOD
-        if avg_loss == 0:
-            rsi = 100.0
-        else:
-            rs = avg_gain / avg_loss
-            rsi = 100.0 - (100.0 / (1.0 + rs))
-        # 2. Calculate today's session VWAP
+        rsi = 100.0 if avg_loss == 0 else 100.0 - (100.0 / (1.0 + (avg_gain / avg_loss)))
+
         today_bars = [b for b in sym_bars if b.timestamp.date() == today_utc]
         cum_pv = sum(((b.high + b.low + b.close) / 3.0) * b.volume for b in today_bars)
         cum_vol = sum(b.volume for b in today_bars)
@@ -189,7 +195,7 @@ def run_bot():
     if not clock.is_open:
         stats = log_performance(equity, cash, voo_now, "Market Closed (Snapshot)")
         msg = (
-            f"⏸️ **CORE-SATELLITE BOT — MARKET CLOSED**\n"
+            f"⏸️ **CORE-SATELLITE v2.0 — MARKET CLOSED**\n"
             f"• **Portfolio Equity:** `${equity:,.2f}` (`{stats['Total_Return_Pct']}` total | `{stats['Alpha_vs_VOO_Pct']}` vs VOO)\n"
             f"• **Cash:** `${cash:,.2f}` | **VOO Price:** `${voo_now:.2f}`\n"
             f"• **Next Market Open:** `{clock.next_open.strftime('%Y-%m-%d %I:%M %p %Z')}`\n"
@@ -199,154 +205,151 @@ def run_bot():
         send_discord(msg)
         return
 
-    # 2. Cancel any stale open orders before rebalancing
+    # 2. Cancel stale open orders before evaluating
     open_orders = trading_client.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN))
     for order in open_orders:
         trading_client.cancel_order_by_id(order.id)
 
-    # 3. Fetch Daily & 15-Minute Intraday Data
-    closes = get_historical_closes(data_client, ALL_SYMBOLS)
+    # 3. Fetch Daily OHLC & 15-Minute Intraday Indicators
+    daily_bars = get_historical_bars(data_client, ALL_SYMBOLS)
     intraday = get_intraday_indicators(data_client, ALL_SYMBOLS)
     target_weights = {sym: 0.0 for sym in ALL_SYMBOLS}
+    stop_alerts = []
 
-    # Core Signal: VOO above 200-day SMA
-    voo_prices = closes.get(CORE_SYMBOL, [])
-    if len(voo_prices) >= SMA_WINDOW:
-        voo_sma200 = sum(voo_prices[-SMA_WINDOW:]) / SMA_WINDOW
-        if voo_prices[-1] > voo_sma200:
-            target_weights[CORE_SYMBOL] = CORE_TARGET_WEIGHT
+    # Core Signal: VOO above 200-day SMA -> VOO, else park 70% in SHV Treasury Yield
+    voo_closes = [b.close for b in daily_bars.get(CORE_SYMBOL, [])]
+    if len(voo_closes) >= SMA_WINDOW and voo_closes[-1] > (sum(voo_closes[-SMA_WINDOW:]) / SMA_WINDOW):
+        target_weights[CORE_SYMBOL] = CORE_TARGET_WEIGHT
+        core_status = "VOO (70% Bull Trend)"
+    else:
+        target_weights[SAFE_HAVEN_SYMBOL] = CORE_TARGET_WEIGHT
+        core_status = "SHV Treasury Hedge (70% Defensive)"
 
-    # Satellite Signal: Top 3 momentum stocks above their 200-day SMA
+    # Satellite Signal: Top 3 momentum stocks above 200 SMA & above 2.5x ATR Trailing Stop
     momentum_scores = []
     for sym in SATELLITE_SYMBOLS:
-        prices = closes.get(sym, [])
-        if len(prices) >= SMA_WINDOW:
-            sma200 = sum(prices[-SMA_WINDOW:]) / SMA_WINDOW
-            last_price = prices[-1]
-            past_price = prices[-MOMENTUM_WINDOW]
-            if last_price > sma200 and past_price > 0:
-                mom_return = (last_price - past_price) / past_price
-                momentum_scores.append((sym, mom_return))
-
-    momentum_scores.sort(key=lambda x: x[1], reverse=True)
-    selected_satellites = momentum_scores[:TOP_N_SATELLITES]
-
-    if selected_satellites:
-        weight_per_sat = SATELLITE_TOTAL_WEIGHT / TOP_N_SATELLITES
-        for sym, _ in selected_satellites:
-            target_weights[sym] = weight_per_sat
-
-    # 4. Read Current Positions
-    positions = trading_client.get_all_positions()
-    current_values = {sym: 0.0 for sym in ALL_SYMBOLS}
-    for pos in positions:
-        if pos.symbol in current_values:
-            current_values[pos.symbol] = float(pos.market_value)
-
-    # 5. Execute Sells First, Then Intraday-Filtered Buys
-    executed_trades = []
-    skipped_notes = []
-    sell_orders = []
-    buy_orders = []
-
-    now_utc = datetime.now(timezone.utc)
-    is_late_session = (now_utc.hour == 20 and now_utc.minute >= 30)  # >= 3:30 PM EST
-
-    for sym in ALL_SYMBOLS:
-        target_dollars = equity * target_weights[sym]
-        current_dollars = current_values[sym]
-        diff_dollars = target_dollars - current_dollars
-
-        if abs(diff_dollars) / equity < REBALANCE_DRIFT_THRESHOLD and target_weights[sym] > 0:
-            continue
-
-        price = get_latest_mid_price(data_client, sym)
-        if price <= 0:
-            continue
-
-        sym_rsi = intraday.get(sym, {}).get("rsi", 50.0)
-        sym_vwap = intraday.get(sym, {}).get("vwap")
-
-        if diff_dollars < -10:
-            qty = math.floor(abs(diff_dollars) / price)
-            if target_weights[sym] == 0.0:
-                for pos in positions:
-                    if pos.symbol == sym:
-                        qty = int(float(pos.qty))
-            if qty >= 1:
-                limit_price = round(price * (1 - LIMIT_BUFFER), 2)
-                sell_orders.append((sym, qty, limit_price))
-
-        elif diff_dollars > 10:
-            # Intraday Entry Timing Filter (waived after 3:30 PM EST so daily targets fill)
-            if not is_late_session:
-                if sym_rsi > RSI_BUY_MAX:
-                    skipped_notes.append(f"{sym} paused (15m RSI {sym_rsi} > {RSI_BUY_MAX})")
-                    continue
-                if sym != CORE_SYMBOL and sym_vwap and price > sym_vwap * VWAP_BUFFER:
-                    skipped_notes.append(f"{sym} paused (${price:.2f} above VWAP ${sym_vwap:.2f})")
-                    continue
-
-            qty = math.floor(diff_dollars / price)
-            if qty >= 1:
-                limit_price = round(price * (1 + LIMIT_BUFFER), 2)
-                buy_orders.append((sym, qty, limit_price))
-
-    for sym, qty, limit_price in sell_orders:
-        order_data = LimitOrderRequest(
-            symbol=sym,
-            qty=qty,
-            side=OrderSide.SELL,
-            time_in_force=TimeInForce.DAY,
-            limit_price=limit_price
-        )
-        trading_client.submit_order(order_data)
-        executed_trades.append(f"SELL {qty} {sym} @ ${limit_price:.2f}")
-
-    for sym, qty, limit_price in buy_orders:
-        order_data = LimitOrderRequest(
-            symbol=sym,
-            qty=qty,
-            side=OrderSide.BUY,
-            time_in_force=TimeInForce.DAY,
-            limit_price=limit_price
-        )
-        trading_client.submit_order(order_data)
-        executed_trades.append(f"BUY {qty} {sym} @ ${limit_price:.2f}")
-
-    # 6. Log Performance & Send Smart Discord Scorecard
-    active_list = [s for s, w in target_weights.items() if w > 0]
-    active_str = " + ".join(active_list) if active_list else "100% Cash"
-    stats = log_performance(equity, cash, voo_now, active_str)
-
-    sat_summary = ", ".join([
-        f"{s} ({m*100:+.1f}%, RSI {intraday.get(s, {}).get('rsi', 'N/A')})"
-        for s, m in selected_satellites
-    ]) or "None (Cash)"
-
-    trades_summary = "\n".join([f"  • {t}" for t in executed_trades]) if executed_trades else "  • No trades executed this check"
-    if skipped_notes:
-        trades_summary += "\n  • **Intraday Filter:** " + "; ".join(skipped_notes)
-
-    scorecard = (
-        f"📊 **CORE-SATELLITE INTRADAY SCORECARD**\n"
-        f"• **Equity:** `${equity:,.2f}` (`{stats['Daily_Return_Pct']}` today | `{stats['Total_Return_Pct']}` total)\n"
-        f"• **Benchmark (`VOO`):** `{stats['VOO_Return_Pct']}` | **Alpha:** `{stats['Alpha_vs_VOO_Pct']}`\n"
-        f"• **Core (`VOO` 70%):** `{'ACTIVE' if target_weights[CORE_SYMBOL] > 0 else 'CASH (Below 200 SMA)'}`\n"
-        f"• **Top Satellites (30%):** `{sat_summary}`\n"
-        f"• **Activity:**\n{trades_summary}"
-    )
-    print(scorecard)
-
-    # Ping Discord whenever trades execute OR during the final 3:45 PM / 4:00 PM EST checks
-    if executed_trades or now_utc.hour >= 20:
-        send_discord(scorecard)
-
-
-if __name__ == "__main__":
-    try:
-        run_bot()
-    except Exception as e:
-        error_msg = f"🚨 **QUANT BOT ERROR:** `{e}`"
-        print(error_msg)
-        send_discord(error_msg)
+        sym_bars = daily_bars.get(sym, [])
+        closes = [b.close for b in sym_bars]
+        if len(closes) >= SMA_WINDOW:
+            sma200 = sum(closes[-SMA_WINDOW:]) / SMA_WINDOW
+            last_price = closes[-1]
+            past_price = closes[-MOMENTUM_WINDOW]
+            atr_stop = compute_atr_stop(sym_bars)
+live_price = get_latest_mid_price(data_client, sym)
+if live_price > 0 and atr_stop > 0 and live_price < atr_stop:
+stop_alerts.append(f"{sym} stopped out (${live_price:.2f} < ATR stop ${atr_stop:.2f})")
+continue
+if last_price > sma200 and past_price > 0:
+mom_return = (last_price - past_price) / past_price
+momentum_scores.append((sym, mom_return))
+momentum_scores.sort(key=lambda x: x[1], reverse=True)
+selected_satellites = momentum_scores[:TOP_N_SATELLITES]
+# Momentum-Weighted Allocation (stronger momentum gets larger slice of the 30%)
+if selected_satellites:
+shifted_scores = [max(m, 0.01) + 0.15 for _, m in selected_satellites]
+total_score = sum(shifted_scores)
+for (sym, _), score in zip(selected_satellites, shifted_scores):
+target_weights[sym] = round(SATELLITE_TOTAL_WEIGHT * (score / total_score), 4)
+# 4. Read Current Positions
+positions = trading_client.get_all_positions()
+current_values = {sym: 0.0 for sym in ALL_SYMBOLS}
+for pos in positions:
+if pos.symbol in current_values:
+current_values[pos.symbol] = float(pos.market_value)
+# 5. Execute Sells First (to free cash & clear margin), Then Cash-Only Buys
+executed_trades = []
+skipped_notes = []
+sell_orders = []
+buy_orders = []
+projected_cash = cash
+now_utc = datetime.now(timezone.utc)
+is_late_session = (now_utc.hour == 20 and now_utc.minute >= 30)
+for sym in ALL_SYMBOLS:
+target_dollars = equity * target_weights[sym]
+current_dollars = current_values[sym]
+diff_dollars = target_dollars - current_dollars
+if abs(diff_dollars) / equity < REBALANCE_DRIFT_THRESHOLD and target_weights[sym] > 0:
+continue
+price = get_latest_mid_price(data_client, sym)
+if price <= 0:
+continue
+sym_rsi = intraday.get(sym, {}).get("rsi", 50.0)
+sym_vwap = intraday.get(sym, {}).get("vwap")
+if diff_dollars < -10:
+qty = math.floor(abs(diff_dollars) / price)
+if target_weights[sym] == 0.0:
+for pos in positions:
+if pos.symbol == sym:
+qty = int(float(pos.qty))
+if qty >= 1:
+limit_price = round(price * (1 - LIMIT_BUFFER), 2)
+sell_orders.append((sym, qty, limit_price))
+projected_cash += qty * limit_price
+elif diff_dollars > 10:
+if not is_late_session and sym not in (CORE_SYMBOL, SAFE_HAVEN_SYMBOL):
+if sym_rsi > RSI_BUY_MAX:
+skipped_notes.append(f"{sym} paused (15m RSI {sym_rsi} > {RSI_BUY_MAX})")
+continue
+if sym_vwap and price > sym_vwap * VWAP_BUFFER:
+skipped_notes.append(f"{sym} paused (${price:.2f} > VWAP ${sym_vwap:.2f})")
+continue
+buy_orders.append((sym, diff_dollars, price))
+# Submit Sells First
+for sym, qty, limit_price in sell_orders:
+order_data = LimitOrderRequest(
+symbol=sym,
+qty=qty,
+side=OrderSide.SELL,
+time_in_force=TimeInForce.DAY,
+limit_price=limit_price
+)
+trading_client.submit_order(order_data)
+executed_trades.append(f"SELL {qty} {sym} @ ${limit_price:.2f}")
+# Submit Buys Strictly Within Available Cash (No Margin Borrowing)
+available_cash = max(projected_cash * 0.995, 0.0)
+for sym, diff_dollars, price in buy_orders:
+spend_dollars = min(diff_dollars, available_cash)
+limit_price = round(price * (1 + LIMIT_BUFFER), 2)
+qty = math.floor(spend_dollars / limit_price)
+if qty >= 1:
+order_data = LimitOrderRequest(
+symbol=sym,
+qty=qty,
+side=OrderSide.BUY,
+time_in_force=TimeInForce.DAY,
+limit_price=limit_price
+)
+trading_client.submit_order(order_data)
+available_cash -= qty * limit_price
+executed_trades.append(f"BUY {qty} {sym} @ ${limit_price:.2f}")
+# 6. Log Performance & Send v2.0 Discord Scorecard
+active_list = [f"{s}({int(w*100)}%)" for s, w in target_weights.items() if w > 0]
+active_str = " + ".join(active_list) if active_list else "100% Cash"
+stats = log_performance(equity, cash, voo_now, active_str)
+sat_summary = ", ".join([
+f"{s} [{int(target_weights[s]100)}%, {m100:+.1f}%, RSI {intraday.get(s, {}).get('rsi', 'N/A')}]"
+for s, m in selected_satellites
+]) or "None (Cash)"
+trades_summary = "\n".join([f"  • {t}" for t in executed_trades]) if executed_trades else "  • No trades executed this check"
+if stop_alerts:
+trades_summary += "\n  • ATR Stop-Loss: " + "; ".join(stop_alerts)
+if skipped_notes:
+trades_summary += "\n  • Intraday Filter: " + "; ".join(skipped_notes)
+scorecard = (
+f"🚀 CORE-SATELLITE v2.0 SCORECARD\n"
+f"• Equity: ${equity:,.2f} ({stats['Daily_Return_Pct']} today | {stats['Total_Return_Pct']} total)\n"
+f"• Benchmark (VOO): {stats['VOO_Return_Pct']} | Alpha: {stats['Alpha_vs_VOO_Pct']}\n"
+f"• Core (70%): {core_status}\n"
+f"• Momentum Satellites (30%): {sat_summary}\n"
+f"• Activity:\n{trades_summary}"
+)
+print(scorecard)
+if executed_trades or stop_alerts or now_utc.hour >= 20:
+send_discord(scorecard)
+if name == "main":
+try:
+run_bot()
+except Exception as e:
+error_msg = f"🚨 QUANT BOT ERROR: {e}"
+print(error_msg)
+send_discord(error_msg)
