@@ -224,7 +224,6 @@ def run_bot():
     else:
         target_weights[SAFE_HAVEN_SYMBOL] = CORE_TARGET_WEIGHT
         core_status = "SHV Treasury Hedge (70% Defensive)"
-
     # Satellite Signal: Top 3 momentum stocks above 200 SMA & above 2.5x ATR Trailing Stop
     momentum_scores = []
     for sym in SATELLITE_SYMBOLS:
@@ -235,121 +234,144 @@ def run_bot():
             last_price = closes[-1]
             past_price = closes[-MOMENTUM_WINDOW]
             atr_stop = compute_atr_stop(sym_bars)
-live_price = get_latest_mid_price(data_client, sym)
-if live_price > 0 and atr_stop > 0 and live_price < atr_stop:
-stop_alerts.append(f"{sym} stopped out (${live_price:.2f} < ATR stop ${atr_stop:.2f})")
-continue
-if last_price > sma200 and past_price > 0:
-mom_return = (last_price - past_price) / past_price
-momentum_scores.append((sym, mom_return))
-momentum_scores.sort(key=lambda x: x[1], reverse=True)
-selected_satellites = momentum_scores[:TOP_N_SATELLITES]
-# Momentum-Weighted Allocation (stronger momentum gets larger slice of the 30%)
-if selected_satellites:
-shifted_scores = [max(m, 0.01) + 0.15 for _, m in selected_satellites]
-total_score = sum(shifted_scores)
-for (sym, _), score in zip(selected_satellites, shifted_scores):
-target_weights[sym] = round(SATELLITE_TOTAL_WEIGHT * (score / total_score), 4)
-# 4. Read Current Positions
-positions = trading_client.get_all_positions()
-current_values = {sym: 0.0 for sym in ALL_SYMBOLS}
-for pos in positions:
-if pos.symbol in current_values:
-current_values[pos.symbol] = float(pos.market_value)
-# 5. Execute Sells First (to free cash & clear margin), Then Cash-Only Buys
-executed_trades = []
-skipped_notes = []
-sell_orders = []
-buy_orders = []
-projected_cash = cash
-now_utc = datetime.now(timezone.utc)
-is_late_session = (now_utc.hour == 20 and now_utc.minute >= 30)
-for sym in ALL_SYMBOLS:
-target_dollars = equity * target_weights[sym]
-current_dollars = current_values[sym]
-diff_dollars = target_dollars - current_dollars
-if abs(diff_dollars) / equity < REBALANCE_DRIFT_THRESHOLD and target_weights[sym] > 0:
-continue
-price = get_latest_mid_price(data_client, sym)
-if price <= 0:
-continue
-sym_rsi = intraday.get(sym, {}).get("rsi", 50.0)
-sym_vwap = intraday.get(sym, {}).get("vwap")
-if diff_dollars < -10:
-qty = math.floor(abs(diff_dollars) / price)
-if target_weights[sym] == 0.0:
-for pos in positions:
-if pos.symbol == sym:
-qty = int(float(pos.qty))
-if qty >= 1:
-limit_price = round(price * (1 - LIMIT_BUFFER), 2)
-sell_orders.append((sym, qty, limit_price))
-projected_cash += qty * limit_price
-elif diff_dollars > 10:
-if not is_late_session and sym not in (CORE_SYMBOL, SAFE_HAVEN_SYMBOL):
-if sym_rsi > RSI_BUY_MAX:
-skipped_notes.append(f"{sym} paused (15m RSI {sym_rsi} > {RSI_BUY_MAX})")
-continue
-if sym_vwap and price > sym_vwap * VWAP_BUFFER:
-skipped_notes.append(f"{sym} paused (${price:.2f} > VWAP ${sym_vwap:.2f})")
-continue
-buy_orders.append((sym, diff_dollars, price))
-# Submit Sells First
-for sym, qty, limit_price in sell_orders:
-order_data = LimitOrderRequest(
-symbol=sym,
-qty=qty,
-side=OrderSide.SELL,
-time_in_force=TimeInForce.DAY,
-limit_price=limit_price
-)
-trading_client.submit_order(order_data)
-executed_trades.append(f"SELL {qty} {sym} @ ${limit_price:.2f}")
-# Submit Buys Strictly Within Available Cash (No Margin Borrowing)
-available_cash = max(projected_cash * 0.995, 0.0)
-for sym, diff_dollars, price in buy_orders:
-spend_dollars = min(diff_dollars, available_cash)
-limit_price = round(price * (1 + LIMIT_BUFFER), 2)
-qty = math.floor(spend_dollars / limit_price)
-if qty >= 1:
-order_data = LimitOrderRequest(
-symbol=sym,
-qty=qty,
-side=OrderSide.BUY,
-time_in_force=TimeInForce.DAY,
-limit_price=limit_price
-)
-trading_client.submit_order(order_data)
-available_cash -= qty * limit_price
-executed_trades.append(f"BUY {qty} {sym} @ ${limit_price:.2f}")
-# 6. Log Performance & Send v2.0 Discord Scorecard
-active_list = [f"{s}({int(w*100)}%)" for s, w in target_weights.items() if w > 0]
-active_str = " + ".join(active_list) if active_list else "100% Cash"
-stats = log_performance(equity, cash, voo_now, active_str)
-sat_summary = ", ".join([
-f"{s} [{int(target_weights[s]100)}%, {m100:+.1f}%, RSI {intraday.get(s, {}).get('rsi', 'N/A')}]"
-for s, m in selected_satellites
-]) or "None (Cash)"
-trades_summary = "\n".join([f"  • {t}" for t in executed_trades]) if executed_trades else "  • No trades executed this check"
-if stop_alerts:
-trades_summary += "\n  • ATR Stop-Loss: " + "; ".join(stop_alerts)
-if skipped_notes:
-trades_summary += "\n  • Intraday Filter: " + "; ".join(skipped_notes)
-scorecard = (
-f"🚀 CORE-SATELLITE v2.0 SCORECARD\n"
-f"• Equity: ${equity:,.2f} ({stats['Daily_Return_Pct']} today | {stats['Total_Return_Pct']} total)\n"
-f"• Benchmark (VOO): {stats['VOO_Return_Pct']} | Alpha: {stats['Alpha_vs_VOO_Pct']}\n"
-f"• Core (70%): {core_status}\n"
-f"• Momentum Satellites (30%): {sat_summary}\n"
-f"• Activity:\n{trades_summary}"
-)
-print(scorecard)
-if executed_trades or stop_alerts or now_utc.hour >= 20:
-send_discord(scorecard)
-if name == "main":
-try:
-run_bot()
-except Exception as e:
-error_msg = f"🚨 QUANT BOT ERROR: {e}"
-print(error_msg)
-send_discord(error_msg)
+            live_price = get_latest_mid_price(data_client, sym)
+
+            if live_price > 0 and atr_stop > 0 and live_price < atr_stop:
+                stop_alerts.append(f"{sym} stopped out (${live_price:.2f} < ATR stop ${atr_stop:.2f})")
+                continue
+
+            if last_price > sma200 and past_price > 0:
+                mom_return = (last_price - past_price) / past_price
+                momentum_scores.append((sym, mom_return))
+
+    momentum_scores.sort(key=lambda x: x[1], reverse=True)
+    selected_satellites = momentum_scores[:TOP_N_SATELLITES]
+
+    # Momentum-Weighted Allocation (stronger momentum gets larger slice of the 30%)
+    if selected_satellites:
+        shifted_scores = [max(m, 0.01) + 0.15 for _, m in selected_satellites]
+        total_score = sum(shifted_scores)
+        for (sym, _), score in zip(selected_satellites, shifted_scores):
+            target_weights[sym] = round(SATELLITE_TOTAL_WEIGHT * (score / total_score), 4)
+
+    # 4. Read Current Positions
+    positions = trading_client.get_all_positions()
+    current_values = {sym: 0.0 for sym in ALL_SYMBOLS}
+    for pos in positions:
+        if pos.symbol in current_values:
+            current_values[pos.symbol] = float(pos.market_value)
+
+    # 5. Execute Sells First (to free cash & clear margin), Then Cash-Only Buys
+    executed_trades = []
+    skipped_notes = []
+    sell_orders = []
+    buy_orders = []
+    projected_cash = cash
+
+    now_utc = datetime.now(timezone.utc)
+    is_late_session = (now_utc.hour == 20 and now_utc.minute >= 30)
+
+    for sym in ALL_SYMBOLS:
+        target_dollars = equity * target_weights[sym]
+        current_dollars = current_values[sym]
+        diff_dollars = target_dollars - current_dollars
+
+        if abs(diff_dollars) / equity < REBALANCE_DRIFT_THRESHOLD and target_weights[sym] > 0:
+            continue
+
+        price = get_latest_mid_price(data_client, sym)
+        if price <= 0:
+            continue
+
+        sym_rsi = intraday.get(sym, {}).get("rsi", 50.0)
+        sym_vwap = intraday.get(sym, {}).get("vwap")
+
+        if diff_dollars < -10:
+            qty = math.floor(abs(diff_dollars) / price)
+            if target_weights[sym] == 0.0:
+                for pos in positions:
+                    if pos.symbol == sym:
+                        qty = int(float(pos.qty))
+            if qty >= 1:
+                limit_price = round(price * (1 - LIMIT_BUFFER), 2)
+                sell_orders.append((sym, qty, limit_price))
+                projected_cash += qty * limit_price
+
+        elif diff_dollars > 10:
+            if not is_late_session and sym not in (CORE_SYMBOL, SAFE_HAVEN_SYMBOL):
+                if sym_rsi > RSI_BUY_MAX:
+                    skipped_notes.append(f"{sym} paused (15m RSI {sym_rsi} > {RSI_BUY_MAX})")
+                    continue
+                if sym_vwap and price > sym_vwap * VWAP_BUFFER:
+                    skipped_notes.append(f"{sym} paused (${price:.2f} > VWAP ${sym_vwap:.2f})")
+                    continue
+            buy_orders.append((sym, diff_dollars, price))
+
+    # Submit Sells First
+    for sym, qty, limit_price in sell_orders:
+        order_data = LimitOrderRequest(
+            symbol=sym,
+            qty=qty,
+            side=OrderSide.SELL,
+            time_in_force=TimeInForce.DAY,
+            limit_price=limit_price
+        )
+        trading_client.submit_order(order_data)
+        executed_trades.append(f"SELL {qty} {sym} @ ${limit_price:.2f}")
+
+    # Submit Buys Strictly Within Available Cash (No Margin Borrowing)
+    available_cash = max(projected_cash * 0.995, 0.0)
+    for sym, diff_dollars, price in buy_orders:
+        spend_dollars = min(diff_dollars, available_cash)
+        limit_price = round(price * (1 + LIMIT_BUFFER), 2)
+        qty = math.floor(spend_dollars / limit_price)
+        if qty >= 1:
+            order_data = LimitOrderRequest(
+                symbol=sym,
+                qty=qty,
+                side=OrderSide.BUY,
+                time_in_force=TimeInForce.DAY,
+                limit_price=limit_price
+            )
+            trading_client.submit_order(order_data)
+            available_cash -= qty * limit_price
+            executed_trades.append(f"BUY {qty} {sym} @ ${limit_price:.2f}")
+
+    # 6. Log Performance & Send v2.0 Discord Scorecard
+    active_list = [f"{s}({int(w*100)}%)" for s, w in target_weights.items() if w > 0]
+    active_str = " + ".join(active_list) if active_list else "100% Cash"
+    stats = log_performance(equity, cash, voo_now, active_str)
+
+    sat_summary = ", ".join([
+        f"{s} [{int(target_weights[s]*100)}%, {m*100:+.1f}%, RSI {intraday.get(s, {}).get('rsi', 'N/A')}]"
+        for s, m in selected_satellites
+    ]) or "None (Cash)"
+
+    trades_summary = "\n".join([f"  • {t}" for t in executed_trades]) if executed_trades else "  • No trades executed this check"
+    if stop_alerts:
+        trades_summary += "\n  • **ATR Stop-Loss:** " + "; ".join(stop_alerts)
+    if skipped_notes:
+        trades_summary += "\n  • **Intraday Filter:** " + "; ".join(skipped_notes)
+
+    scorecard = (
+        f"🚀 **CORE-SATELLITE v2.0 SCORECARD**\n"
+        f"• **Equity:** `${equity:,.2f}` (`{stats['Daily_Return_Pct']}` today | `{stats['Total_Return_Pct']}` total)\n"
+        f"• **Benchmark (`VOO`):** `{stats['VOO_Return_Pct']}` | **Alpha:** `{stats['Alpha_vs_VOO_Pct']}`\n"
+        f"• **Core (70%):** `{core_status}`\n"
+        f"• **Momentum Satellites (30%):** `{sat_summary}`\n"
+        f"• **Activity:**\n{trades_summary}"
+    )
+    print(scorecard)
+
+    if executed_trades or stop_alerts or now_utc.hour >= 20:
+        send_discord(scorecard)
+
+if __name__ == "__main__":
+    try:
+        run_bot()
+    except Exception as e:
+        error_msg = f"🚨 **QUANT BOT ERROR:** `{e}`"
+        print(error_msg)
+        send_discord(error_msg)
+
+  
