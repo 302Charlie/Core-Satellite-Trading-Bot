@@ -23,5 +23,5 @@ jobs:
 
       - name: Run weekly_report.py
         env:
-          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+         DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_REPORT_WEBHOOK }}
         run: python weekly_report.py
