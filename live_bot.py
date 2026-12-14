@@ -221,7 +221,7 @@ def run_bot():
     cash = float(account.cash)
     voo_now = get_latest_mid_price(data_client, CORE_SYMBOL)
 
-     if not clock.is_open:
+    if not clock.is_open:
         stats = log_performance(equity, cash, voo_now, "Market Closed (Snapshot)")
         chart = generate_equity_chart()
         msg = (
@@ -233,6 +233,7 @@ def run_bot():
         print(msg)
         send_discord(msg, chart)
         return
+
 
     # 2. Cancel stale open orders before evaluating
     open_orders = trading_client.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN))
