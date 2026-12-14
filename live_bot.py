@@ -221,18 +221,19 @@ def run_bot():
     cash = float(account.cash)
     voo_now = get_latest_mid_price(data_client, CORE_SYMBOL)
 
-    if not clock.is_open:
+     if not clock.is_open:
         stats = log_performance(equity, cash, voo_now, "Market Closed (Snapshot)")
         chart = generate_equity_chart()
         msg = (
             f"⏸️ **CORE-SATELLITE v3.0 — MARKET CLOSED**\n"
-    f"• Portfolio Equity: ${equity:,.2f} ({stats['Total_Return_Pct']} total | {stats['Alpha_vs_VOO_Pct']} vs VOO)\n"
-    f"• Cash: ${cash:,.2f} | VOO Price: ${voo_now:.2f}\n"
-    f"• Next Market Open: {clock.next_open.strftime('%Y-%m-%d %I:%M %p %Z')}"
-    )
-    print(msg)
-    send_discord(msg, chart)
-    return
+            f"• Portfolio Equity: ${equity:,.2f} ({stats['Total_Return_Pct']} total | {stats['Alpha_vs_VOO_Pct']} vs VOO)\n"
+            f"• Cash: ${cash:,.2f} | VOO Price: ${voo_now:.2f}\n"
+            f"• Next Market Open: {clock.next_open.strftime('%Y-%m-%d %I:%M %p %Z')}"
+        )
+        print(msg)
+        send_discord(msg, chart)
+        return
+
     # 2. Cancel stale open orders before evaluating
     open_orders = trading_client.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN))
     for order in open_orders:
