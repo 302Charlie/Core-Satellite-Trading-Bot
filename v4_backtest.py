@@ -239,7 +239,14 @@ if __name__ == "__main__":
     print("====================================================================\n")
     save_chart(eq_v4, eq_v45)
     send_to_discord(m_v4, m_v45)
-  ### Step 2: Point `.github/workflows/backtest.yml` to `scout_backtest.py`
-1. Open **`.github/workflows/backtest.yml`**, click the **pencil (Edit)** icon, and change the last line from `run: python v4_backtest.py` to:
-   ```yaml
-   run: python scout_backtest.py
+    m_v4 = compute_metrics(eq_v4)
+    m_v45 = compute_metrics(eq_v45)
+
+    print("\n================ SCOUT BACKTEST RESULTS (2019-2026) ================")
+    print(f"v4.0  -> Final: ${m_v4['final']:,.2f} | CAGR: {m_v4['cagr']:.2f}% | Sharpe: {m_v4['sharpe']:.2f} | MaxDD: {m_v4['max_dd']:.2f}%")
+    print(f"v4.5  -> Final: ${m_v45['final']:,.2f} | CAGR: {m_v45['cagr']:.2f}% | Sharpe: {m_v45['sharpe']:.2f} | MaxDD: {m_v45['max_dd']:.2f}%")
+    print("====================================================================\n")
+
+    save_chart(eq_v4, eq_v45)
+    send_to_discord(m_v4, m_v45)
+
