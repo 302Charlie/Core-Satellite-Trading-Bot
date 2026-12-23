@@ -452,41 +452,46 @@ def run_bot():
             qty=qty,
             side=OrderSide.BUY,
             time_in_force=TimeInForce.DAY,
-limit_price=limit_price
-)
-trading_client.submit_order(order_req)
-executed_trades.append(f"BUY {qty:g} {sym} @ ${limit_price:.2f}")
-# 8. Log Performance & Send Discord Scorecard
-active_list = [f"{s} ({w*100:.0f}%)" for s, w in target_weights.items() if w > 0]
-active_str = ", ".join(active_list) if active_list else "100% Cash"
-stats = log_performance(equity, cash, voo_now, active_str)
-chart = generate_equity_chart()
-mega_summary = ", ".join(
-f"{s} [{target_weights[s]100:.0f}%, {m100:+.1f}%]" for s, m in selected_megas
-) or "None"
-scout_summary = ", ".join(
-f"{s} [{target_weights[s]100:.0f}%, {m100:+.1f}%]" for s, m in selected_scouts
-) or "None (No Volume Breakouts)"
-activity_lines = executed_trades if executed_trades else ["No trades executed this check"]
-if stop_alerts:
-activity_lines.append(f"Risk Trigger: {'; '.join(stop_alerts)}")
-if skipped_notes:
-activity_lines.append(f"Intraday Filter: {'; '.join(skipped_notes)}")
-msg = (
-f"🏆 CORE-SATELLITE v4.5 SCORECARD\n"
-f"• Equity: ${equity:,.2f} ({stats['Daily_Return_Pct']} today | {stats['Total_Return_Pct']} total)\n"
-f"• Benchmark (VOO): {stats['VOO_Return_Pct']} | Alpha: {stats['Alpha_vs_VOO_Pct']}\n"
-f"• Regime: {regime_note} | Core: {core_status}\n"
-f"• Mega Satellites (15%): {mega_summary}\n"
-f"• Breakout Scouts (15%): {scout_summary}\n"
-f"• Activity:\n" + "\n".join(f"  • {line}" for line in activity_lines)
-)
-print(msg)
-send_discord(msg, chart)
-if name == "main":
-try:
-run_bot()
-except Exception as e:
-err_msg = f"🚨 QUANT BOT ERROR: {e}"
-print(err_msg)
-send_discord(err_msg)
+            limit_price=limit_price
+        )
+        trading_client.submit_order(order_req)
+        executed_trades.append(f"BUY {qty:g} {sym} @ ${limit_price:.2f}")
+
+    # 8. Log Performance & Send Discord Scorecard
+    active_list = [f"{s} ({round(w * 100)}%)" for s, w in target_weights.items() if w > 0]
+    active_str = ", ".join(active_list) if active_list else "100% Cash"
+    stats = log_performance(equity, cash, voo_now, active_str)
+    chart = generate_equity_chart()
+
+    mega_summary = ", ".join(
+        f"{s} [{round(target_weights[s] * 100)}%, {round(m * 100, 1):+.1f}%]" for s, m in selected_megas
+    ) or "None"
+    scout_summary = ", ".join(
+        f"{s} [{round(target_weights[s] * 100)}%, {round(m * 100, 1):+.1f}%]" for s, m in selected_scouts
+    ) or "None (No Volume Breakouts)"
+
+    activity_lines = executed_trades if executed_trades else ["No trades executed this check"]
+    if stop_alerts:
+        activity_lines.append(f"Risk Trigger: {'; '.join(stop_alerts)}")
+    if skipped_notes:
+        activity_lines.append(f"Intraday Filter: {'; '.join(skipped_notes)}")
+
+    msg = (
+        f"🏆 **CORE-SATELLITE v4.5 SCORECARD**\n"
+        f"• **Equity:** ${equity:,.2f} ({stats['Daily_Return_Pct']} today | {stats['Total_Return_Pct']} total)\n"
+        f"• **Benchmark (VOO):** {stats['VOO_Return_Pct']} | **Alpha:** {stats['Alpha_vs_VOO_Pct']}\n"
+        f"• **Regime:** {regime_note} | **Core:** {core_status}\n"
+        f"• **Mega Satellites (15%):** {mega_summary}\n"
+        f"• **Breakout Scouts (15%):** {scout_summary}\n"
+        f"• **Activity:**\n" + "\n".join(f"  • {line}" for line in activity_lines)
+    )
+    print(msg)
+    send_discord(msg, chart)
+
+if __name__ == "__main__":
+    try:
+        run_bot()
+    except Exception as e:
+        err_msg = f"🚨 **QUANT BOT ERROR:** {e}"
+        print(err_msg)
+        send_discord(err_msg)
