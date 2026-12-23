@@ -222,205 +222,236 @@ def log_performance(equity: float, cash: float, voo_price: float, active_holding
 
 def run_bot():
     if not API_KEY or not SECRET_KEY:
-raise ValueError("Missing ALPACA_API_KEY or ALPACA_SECRET_KEY in environment variables.")
-trading_client = TradingClient(API_KEY, SECRET_KEY, paper=True)
-data_client = StockHistoricalDataClient(API_KEY, SECRET_KEY)
-clock = trading_client.get_clock()
-account = trading_client.get_account()
-equity = float(account.equity)
-cash = float(account.cash)
-voo_now = get_latest_mid_price(data_client, CORE_SYMBOL)
-if not clock.is_open:
-stats = log_performance(equity, cash, voo_now, "Market Closed (Snapshot)")
-chart = generate_equity_chart()
-msg = (
-f"⏸️ CORE-SATELLITE v4.5 — MARKET CLOSED\n"
-f"• Portfolio Equity: ${equity:,.2f} ({stats['Total_Return_Pct']} total | {stats['Alpha_vs_VOO_Pct']} vs VOO)\n"
-f"• Cash: ${cash:,.2f} | VOO Price: ${voo_now:.2f}\n"
-f"• Next Market Open: {clock.next_open.strftime('%Y-%m-%d %I:%M %p %Z')}"
-)
-print(msg)
-send_discord(msg, chart)
-return
-# 2. Cancel stale open orders before evaluating
-open_orders = trading_client.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN))
-for order in open_orders:
-trading_client.cancel_order_by_id(order.id)
-# 3. Fetch Daily OHLCV Bars & Volatility Regime
-daily_bars = get_historical_bars(data_client, ALL_SYMBOLS)
-target_weights = {sym: 0.0 for sym in ALL_SYMBOLS}
-stop_alerts = []
-vixy_closes = [b.close for b in daily_bars.get(VOLATILITY_SYMBOL, [])]
-vixy_live = get_latest_mid_price(data_client, VOLATILITY_SYMBOL)
-if len(vixy_closes) >= 20 and vixy_live > (sum(vixy_closes[-20:]) / 20) * 1.20:
-satellite_budget = SATELLITE_BASE_WEIGHT * 0.50
-core_budget = 1.0 - satellite_budget
-regime_note = "⚠️ HIGH VIXY SPIKE (Tech Risk Cut 50%)"
-else:
-satellite_budget = SATELLITE_BASE_WEIGHT
-core_budget = CORE_TARGET_WEIGHT
-regime_note = "✅ Normal Volatility"
-mega_budget = satellite_budget * 0.50
-scout_budget = satellite_budget * 0.50
-# 4. v4.0 All-Weather Core Signal (70%)
-voo_closes = [b.close for b in daily_bars.get(CORE_SYMBOL, [])]
-if len(voo_closes) >= SMA_WINDOW and voo_closes[-1] > (sum(voo_closes[-SMA_WINDOW:]) / SMA_WINDOW):
-target_weights[CORE_SYMBOL] = core_budget
-core_status = f"VOO ({int(core_budget100)}% Bull Trend)"
-else:
-haven_candidates = []
-for h_sym in SAFE_HAVEN_SYMBOLS:
-h_closes = [b.close for b in daily_bars.get(h_sym, [])]
-if len(h_closes) >= MOMENTUM_WINDOW + 1:
-h_mom = (h_closes[-1] - h_closes[-MOMENTUM_WINDOW]) / h_closes[-MOMENTUM_WINDOW]
-if h_sym == "SHV":
-haven_candidates.append((h_mom, h_sym))
-elif len(h_closes) >= HAVEN_SMA_WINDOW and h_closes[-1] > (sum(h_closes[-HAVEN_SMA_WINDOW:]) / HAVEN_SMA_WINDOW):
-haven_candidates.append((h_mom, h_sym))
-haven_candidates.sort(reverse=True)
-best_haven = haven_candidates[0][1] if haven_candidates else "SHV"
-target_weights[best_haven] = core_budget
-core_status = f"{best_haven} All-Weather Hedge ({int(core_budget100)}% Defensive)"
-# 5. Mega-Cap Momentum Selection (15%)
-mega_scores = []
-for sym in MEGA_SYMBOLS:
-sym_bars = daily_bars.get(sym, [])
-closes = [b.close for b in sym_bars]
-if len(closes) >= SMA_WINDOW:
-sma200 = sum(closes[-SMA_WINDOW:]) / SMA_WINDOW
-last_price = closes[-1]
-past_price = closes[-MOMENTUM_WINDOW]
-atr_stop = compute_atr_stop(sym_bars)
-live_price = get_latest_mid_price(data_client, sym)
-if live_price > 0 and atr_stop > 0 and live_price < atr_stop:
-stop_alerts.append(f"{sym} ATR stop (${live_price:.2f} < ${atr_stop:.2f})")
-continue
-if last_price > sma200 and past_price > 0:
-mom_return = (last_price - past_price) / past_price
-mega_scores.append((sym, mom_return))
-mega_scores.sort(key=lambda x: x[1], reverse=True)
-selected_megas = mega_scores[:TOP_N_MEGA]
-# 6. Mid-Cap Breakout Scout Selection (15%: Price > $15, 5d Vol >= 1.2x 20d Vol, Above 50 SMA)
-scout_scores = []
-for sym in SCOUT_SYMBOLS:
-sym_bars = daily_bars.get(sym, [])
-closes = [b.close for b in sym_bars]
-vols = [b.volume for b in sym_bars]
-if len(closes) >= HAVEN_SMA_WINDOW and len(vols) >= 20:
-sma50 = sum(closes[-HAVEN_SMA_WINDOW:]) / HAVEN_SMA_WINDOW
-last_price = closes[-1]
-past_price = closes[-MOMENTUM_WINDOW] if len(closes) >= MOMENTUM_WINDOW else closes[0]
-vol5 = sum(vols[-5:]) / 5.0
-vol20 = sum(vols[-20:]) / 20.0
-atr_stop = compute_atr_stop(sym_bars)
-live_price = get_latest_mid_price(data_client, sym)
-if live_price > 0 and atr_stop > 0 and live_price < atr_stop:
-continue
-if (
-last_price > 15.0
-and last_price > sma50
-and past_price > 0
-and vol20 > 0
-and (vol5 / vol20) >= 1.20
-):
-mom_return = (last_price - past_price) / past_price
-if mom_return > 0.05:
-scout_scores.append((sym, mom_return))
-scout_scores.sort(key=lambda x: x[1], reverse=True)
-selected_scouts = scout_scores[:TOP_N_SCOUT]
-# Fetch 15m Intraday Indicators only for selected candidates + active positions
-positions = trading_client.get_all_positions()
-active_syms = list(dict.fromkeys(
-[s for s, _ in selected_megas] + [s for s, _ in selected_scouts] + [p.symbol for p in positions]
-))
-intraday = get_intraday_indicators(data_client, active_syms) if active_syms else {}
-# Assign Mega-Cap Weights
-if selected_megas:
-shifted = [max(m, 0.01) + 0.15 for _, m in selected_megas]
-tot = sum(shifted)
-for (sym, _), sc in zip(selected_megas, shifted):
-w = round(mega_budget * (sc / tot), 4)
-if intraday.get(sym, {}).get("rsi", 50.0) > RSI_TRIM_LEVEL:
-w = round(w * 0.50, 4)
-stop_alerts.append(f"{sym} parabolic trim (15m RSI > {RSI_TRIM_LEVEL})")
-target_weights[sym] += w
-# Assign Mid-Cap Scout Weights
-if selected_scouts:
-shifted = [max(m, 0.01) + 0.15 for _, m in selected_scouts]
-tot = sum(shifted)
-for (sym, _), sc in zip(selected_scouts, shifted):
-w = round(scout_budget * (sc / tot), 4)
-if intraday.get(sym, {}).get("rsi", 50.0) > RSI_TRIM_LEVEL:
-w = round(w * 0.50, 4)
-stop_alerts.append(f"{sym} scout parabolic trim (15m RSI > {RSI_TRIM_LEVEL})")
-target_weights[sym] += w
-# 7. Read Current Positions & Execute Fractional Rebalance
-current_values = {sym: 0.0 for sym in ALL_SYMBOLS}
-current_qtys = {sym: 0.0 for sym in ALL_SYMBOLS}
-for pos in positions:
-if pos.symbol in current_values:
-current_values[pos.symbol] = float(pos.market_value)
-current_qtys[pos.symbol] = float(pos.qty)
-executed_trades = []
-skipped_notes = []
-sell_orders = []
-buy_orders = []
-projected_cash = cash
-now_utc = datetime.now(timezone.utc)
-is_late_session = (now_utc.hour == 20 and now_utc.minute >= 30)
-core_and_havens = [CORE_SYMBOL] + SAFE_HAVEN_SYMBOLS
-for sym in ALL_SYMBOLS:
-if sym == VOLATILITY_SYMBOL:
-continue
-target_dollars = equity * target_weights[sym]
-current_dollars = current_values[sym]
-diff_dollars = target_dollars - current_dollars
-if abs(diff_dollars) / equity < REBALANCE_DRIFT_THRESHOLD and target_weights[sym] > 0:
-continue
-price = get_latest_mid_price(data_client, sym)
-if price <= 0:
-continue
-sym_rsi = intraday.get(sym, {}).get("rsi", 50.0)
-sym_vwap = intraday.get(sym, {}).get("vwap")
-if diff_dollars < -10:
-if target_weights[sym] == 0.0:
-qty = round(current_qtys[sym], 4)
-else:
-qty = round(min(abs(diff_dollars) / price, current_qtys[sym]), 4)
-if qty >= 0.01:
-limit_price = round(price * (1 - LIMIT_BUFFER), 2)
-sell_orders.append((sym, qty, limit_price))
-projected_cash += qty * limit_price
-elif diff_dollars > 10:
-if not is_late_session and sym not in core_and_havens:
-if sym_rsi > RSI_BUY_MAX:
-skipped_notes.append(f"{sym} paused (15m RSI {sym_rsi} > {RSI_BUY_MAX})")
-continue
-if sym_vwap and price > sym_vwap * VWAP_BUFFER:
-skipped_notes.append(f"{sym} paused (${price:.2f} > VWAP ${sym_vwap:.2f})")
-continue
-buy_dollars = min(diff_dollars, projected_cash * 0.995)
-qty = round(buy_dollars / price, 4)
-if qty >= 0.01:
-limit_price = round(price * (1 + LIMIT_BUFFER), 2)
-buy_orders.append((sym, qty, limit_price))
-projected_cash -= qty * limit_price
-for sym, qty, limit_price in sell_orders:
-order_req = LimitOrderRequest(
-symbol=sym,
-qty=qty,
-side=OrderSide.SELL,
-time_in_force=TimeInForce.DAY,
-limit_price=limit_price
-)
-trading_client.submit_order(order_req)
-executed_trades.append(f"SELL {qty:g} {sym} @ ${limit_price:.2f}")
-for sym, qty, limit_price in buy_orders:
-order_req = LimitOrderRequest(
-symbol=sym,
-qty=qty,
-side=OrderSide.BUY,
-time_in_force=TimeInForce.DAY,
+        raise ValueError("Missing ALPACA_API_KEY or ALPACA_SECRET_KEY in environment variables.")
+
+    trading_client = TradingClient(API_KEY, SECRET_KEY, paper=True)
+    data_client = StockHistoricalDataClient(API_KEY, SECRET_KEY)
+
+    clock = trading_client.get_clock()
+    account = trading_client.get_account()
+    equity = float(account.equity)
+    cash = float(account.cash)
+    voo_now = get_latest_mid_price(data_client, CORE_SYMBOL)
+
+    if not clock.is_open:
+        stats = log_performance(equity, cash, voo_now, "Market Closed (Snapshot)")
+        chart = generate_equity_chart()
+        msg = (
+            f"⏸️ **CORE-SATELLITE v4.5 — MARKET CLOSED**\n"
+            f"• Portfolio Equity: ${equity:,.2f} ({stats['Total_Return_Pct']} total | {stats['Alpha_vs_VOO_Pct']} vs VOO)\n"
+            f"• Cash: ${cash:,.2f} | VOO Price: ${voo_now:.2f}\n"
+            f"• Next Market Open: {clock.next_open.strftime('%Y-%m-%d %I:%M %p %Z')}"
+        )
+        print(msg)
+        send_discord(msg, chart)
+        return
+
+    # 2. Cancel stale open orders before evaluating
+    open_orders = trading_client.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN))
+    for order in open_orders:
+        trading_client.cancel_order_by_id(order.id)
+
+    # 3. Fetch Daily OHLCV Bars & Volatility Regime
+    daily_bars = get_historical_bars(data_client, ALL_SYMBOLS)
+    target_weights = {sym: 0.0 for sym in ALL_SYMBOLS}
+    stop_alerts = []
+
+    vixy_closes = [b.close for b in daily_bars.get(VOLATILITY_SYMBOL, [])]
+    vixy_live = get_latest_mid_price(data_client, VOLATILITY_SYMBOL)
+    if len(vixy_closes) >= 20 and vixy_live > (sum(vixy_closes[-20:]) / 20) * 1.20:
+        satellite_budget = SATELLITE_BASE_WEIGHT * 0.50
+        core_budget = 1.0 - satellite_budget
+        regime_note = "⚠️ HIGH VIXY SPIKE (Tech Risk Cut 50%)"
+    else:
+        satellite_budget = SATELLITE_BASE_WEIGHT
+        core_budget = CORE_TARGET_WEIGHT
+        regime_note = "✅ Normal Volatility"
+
+    mega_budget = satellite_budget * 0.50
+    scout_budget = satellite_budget * 0.50
+
+    # 4. v4.0 All-Weather Core Signal (70%)
+    voo_closes = [b.close for b in daily_bars.get(CORE_SYMBOL, [])]
+    if len(voo_closes) >= SMA_WINDOW and voo_closes[-1] > (sum(voo_closes[-SMA_WINDOW:]) / SMA_WINDOW):
+        target_weights[CORE_SYMBOL] = core_budget
+        core_status = f"VOO ({int(core_budget*100)}% Bull Trend)"
+    else:
+        haven_candidates = []
+        for h_sym in SAFE_HAVEN_SYMBOLS:
+            h_closes = [b.close for b in daily_bars.get(h_sym, [])]
+            if len(h_closes) >= MOMENTUM_WINDOW + 1:
+                h_mom = (h_closes[-1] - h_closes[-MOMENTUM_WINDOW]) / h_closes[-MOMENTUM_WINDOW]
+                if h_sym == "SHV":
+                    haven_candidates.append((h_mom, h_sym))
+                elif len(h_closes) >= HAVEN_SMA_WINDOW and h_closes[-1] > (sum(h_closes[-HAVEN_SMA_WINDOW:]) / HAVEN_SMA_WINDOW):
+                    haven_candidates.append((h_mom, h_sym))
+        haven_candidates.sort(reverse=True)
+        best_haven = haven_candidates[0][1] if haven_candidates else "SHV"
+        target_weights[best_haven] = core_budget
+        core_status = f"{best_haven} All-Weather Hedge ({int(core_budget*100)}% Defensive)"
+
+    # 5. Mega-Cap Momentum Selection (15%)
+    mega_scores = []
+    for sym in MEGA_SYMBOLS:
+        sym_bars = daily_bars.get(sym, [])
+        closes = [b.close for b in sym_bars]
+        if len(closes) >= SMA_WINDOW:
+            sma200 = sum(closes[-SMA_WINDOW:]) / SMA_WINDOW
+            last_price = closes[-1]
+            past_price = closes[-MOMENTUM_WINDOW]
+            atr_stop = compute_atr_stop(sym_bars)
+            live_price = get_latest_mid_price(data_client, sym)
+
+            if live_price > 0 and atr_stop > 0 and live_price < atr_stop:
+                stop_alerts.append(f"{sym} ATR stop (${live_price:.2f} < ${atr_stop:.2f})")
+                continue
+
+            if last_price > sma200 and past_price > 0:
+                mom_return = (last_price - past_price) / past_price
+                mega_scores.append((sym, mom_return))
+
+    mega_scores.sort(key=lambda x: x[1], reverse=True)
+    selected_megas = mega_scores[:TOP_N_MEGA]
+
+    # 6. Mid-Cap Breakout Scout Selection (15%: Price > $15, 5d Vol >= 1.2x 20d Vol, Above 50 SMA)
+    scout_scores = []
+    for sym in SCOUT_SYMBOLS:
+        sym_bars = daily_bars.get(sym, [])
+        closes = [b.close for b in sym_bars]
+        vols = [b.volume for b in sym_bars]
+        if len(closes) >= HAVEN_SMA_WINDOW and len(vols) >= 20:
+            sma50 = sum(closes[-HAVEN_SMA_WINDOW:]) / HAVEN_SMA_WINDOW
+            last_price = closes[-1]
+            past_price = closes[-MOMENTUM_WINDOW] if len(closes) >= MOMENTUM_WINDOW else closes[0]
+            vol5 = sum(vols[-5:]) / 5.0
+            vol20 = sum(vols[-20:]) / 20.0
+            atr_stop = compute_atr_stop(sym_bars)
+            live_price = get_latest_mid_price(data_client, sym)
+
+            if live_price > 0 and atr_stop > 0 and live_price < atr_stop:
+                continue
+
+            if (
+                last_price > 15.0
+                and last_price > sma50
+                and past_price > 0
+                and vol20 > 0
+                and (vol5 / vol20) >= 1.20
+            ):
+                mom_return = (last_price - past_price) / past_price
+                if mom_return > 0.05:
+                    scout_scores.append((sym, mom_return))
+
+    scout_scores.sort(key=lambda x: x[1], reverse=True)
+    selected_scouts = scout_scores[:TOP_N_SCOUT]
+
+    # Fetch 15m Intraday Indicators only for selected candidates + active positions
+    positions = trading_client.get_all_positions()
+    active_syms = list(dict.fromkeys(
+        [s for s, _ in selected_megas] + [s for s, _ in selected_scouts] + [p.symbol for p in positions]
+    ))
+    intraday = get_intraday_indicators(data_client, active_syms) if active_syms else {}
+
+    # Assign Mega-Cap Weights
+    if selected_megas:
+        shifted = [max(m, 0.01) + 0.15 for _, m in selected_megas]
+        tot = sum(shifted)
+        for (sym, _), sc in zip(selected_megas, shifted):
+            w = round(mega_budget * (sc / tot), 4)
+            if intraday.get(sym, {}).get("rsi", 50.0) > RSI_TRIM_LEVEL:
+                w = round(w * 0.50, 4)
+                stop_alerts.append(f"{sym} parabolic trim (15m RSI > {RSI_TRIM_LEVEL})")
+            target_weights[sym] += w
+
+    # Assign Mid-Cap Scout Weights
+    if selected_scouts:
+        shifted = [max(m, 0.01) + 0.15 for _, m in selected_scouts]
+        tot = sum(shifted)
+        for (sym, _), sc in zip(selected_scouts, shifted):
+            w = round(scout_budget * (sc / tot), 4)
+            if intraday.get(sym, {}).get("rsi", 50.0) > RSI_TRIM_LEVEL:
+                w = round(w * 0.50, 4)
+                stop_alerts.append(f"{sym} scout parabolic trim (15m RSI > {RSI_TRIM_LEVEL})")
+            target_weights[sym] += w
+
+    # 7. Read Current Positions & Execute Fractional Rebalance
+    current_values = {sym: 0.0 for sym in ALL_SYMBOLS}
+    current_qtys = {sym: 0.0 for sym in ALL_SYMBOLS}
+    for pos in positions:
+        if pos.symbol in current_values:
+            current_values[pos.symbol] = float(pos.market_value)
+            current_qtys[pos.symbol] = float(pos.qty)
+
+    executed_trades = []
+    skipped_notes = []
+    sell_orders = []
+    buy_orders = []
+    projected_cash = cash
+
+    now_utc = datetime.now(timezone.utc)
+    is_late_session = (now_utc.hour == 20 and now_utc.minute >= 30)
+    core_and_havens = [CORE_SYMBOL] + SAFE_HAVEN_SYMBOLS
+
+    for sym in ALL_SYMBOLS:
+        if sym == VOLATILITY_SYMBOL:
+            continue
+        target_dollars = equity * target_weights[sym]
+        current_dollars = current_values[sym]
+        diff_dollars = target_dollars - current_dollars
+
+        if abs(diff_dollars) / equity < REBALANCE_DRIFT_THRESHOLD and target_weights[sym] > 0:
+            continue
+
+        price = get_latest_mid_price(data_client, sym)
+        if price <= 0:
+            continue
+
+        sym_rsi = intraday.get(sym, {}).get("rsi", 50.0)
+        sym_vwap = intraday.get(sym, {}).get("vwap")
+
+        if diff_dollars < -10:
+            if target_weights[sym] == 0.0:
+                qty = round(current_qtys[sym], 4)
+            else:
+                qty = round(min(abs(diff_dollars) / price, current_qtys[sym]), 4)
+            if qty >= 0.01:
+                limit_price = round(price * (1 - LIMIT_BUFFER), 2)
+                sell_orders.append((sym, qty, limit_price))
+                projected_cash += qty * limit_price
+
+        elif diff_dollars > 10:
+            if not is_late_session and sym not in core_and_havens:
+                if sym_rsi > RSI_BUY_MAX:
+                    skipped_notes.append(f"{sym} paused (15m RSI {sym_rsi} > {RSI_BUY_MAX})")
+                    continue
+                if sym_vwap and price > sym_vwap * VWAP_BUFFER:
+                    skipped_notes.append(f"{sym} paused (${price:.2f} > VWAP ${sym_vwap:.2f})")
+                    continue
+
+            buy_dollars = min(diff_dollars, projected_cash * 0.995)
+            qty = round(buy_dollars / price, 4)
+            if qty >= 0.01:
+                limit_price = round(price * (1 + LIMIT_BUFFER), 2)
+                buy_orders.append((sym, qty, limit_price))
+                projected_cash -= qty * limit_price
+
+    for sym, qty, limit_price in sell_orders:
+        order_req = LimitOrderRequest(
+            symbol=sym,
+            qty=qty,
+            side=OrderSide.SELL,
+            time_in_force=TimeInForce.DAY,
+            limit_price=limit_price
+        )
+        trading_client.submit_order(order_req)
+        executed_trades.append(f"SELL {qty:g} {sym} @ ${limit_price:.2f}")
+
+    for sym, qty, limit_price in buy_orders:
+        order_req = LimitOrderRequest(
+            symbol=sym,
+            qty=qty,
+            side=OrderSide.BUY,
+            time_in_force=TimeInForce.DAY,
 limit_price=limit_price
 )
 trading_client.submit_order(order_req)
