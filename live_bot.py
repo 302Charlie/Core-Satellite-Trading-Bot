@@ -15,6 +15,10 @@ from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.requests import StockBarsRequest, StockLatestTradeRequest
 from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 from alpaca.data.enums import DataFeed, Adjustment
+from strategy import (
+    ALL_SYMBOLS, CORE_SYMBOL, SAFE_HAVEN_SYMBOLS, VOLATILITY_SYMBOL,
+    RSI_TRIM_LEVEL, select_targets, build_weights, needs_trade,
+)
 
 # ==========================================
 # 1. CLOUD SECRETS & v4.5 CONFIGURATION
@@ -23,31 +27,9 @@ API_KEY = os.environ.get("ALPACA_API_KEY")
 SECRET_KEY = os.environ.get("ALPACA_SECRET_KEY")
 DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL")
 
-CORE_SYMBOL = "VOO"
-SAFE_HAVEN_SYMBOLS = ["SHV", "GLD", "TLT"]  # v4.0 All-Weather Safe Havens
-VOLATILITY_SYMBOL = "VIXY"                  # Volatility spike circuit breaker
-MEGA_SYMBOLS = ["NVDA", "MSFT", "AAPL", "GOOGL", "AMZN", "META", "AVGO"]
-SCOUT_SYMBOLS = [
-    "SMCI", "CELH", "ELF", "DUOL", "CAVA", "ONON", "CRWD", "NET", "DDOG", "ZS",
-    "MDB", "PLTR", "SOFI", "HOOD", "AXON", "DECK", "TOST", "IOT", "GTLB", "AFRM",
-    "RKLB", "ASTS", "HIMS", "FSLR", "ENPH", "VST", "CEG", "GEV", "FIX", "EME"
-]
-ALL_SYMBOLS = list(dict.fromkeys([CORE_SYMBOL] + SAFE_HAVEN_SYMBOLS + [VOLATILITY_SYMBOL] + MEGA_SYMBOLS + SCOUT_SYMBOLS))
-
-CORE_TARGET_WEIGHT = 0.70        # 70% Core (VOO or top All-Weather Safe Haven)
-SATELLITE_BASE_WEIGHT = 0.30     # 30% Total Satellite (15% Mega + 15% Scout; halved if VIXY spikes)
-TOP_N_MEGA = 2                   # Top 2 Mega-Cap momentum leaders
-TOP_N_SCOUT = 2                  # Top 2 Mid-Cap volume breakout scouts
-SMA_WINDOW = 200                 # 200-day trend filter
-HAVEN_SMA_WINDOW = 50            # 50-day trend filter for GLD, TLT & Scouts
-MOMENTUM_WINDOW = 63             # ~3-month momentum lookback
-ATR_WINDOW = 14                  # 14-day volatility window
-ATR_STOP_MULTIPLIER = 2.5        # Trailing stop = 2.5x ATR below 14-day high
-REBALANCE_DRIFT_THRESHOLD = 0.02 # 2% drift tolerance before rebalancing
 LIMIT_BUFFER = 0.002             # 0.2% limit buffer for reliable fills
 RSI_PERIOD = 14                  # 14-bar (15-minute) intraday RSI
 RSI_BUY_MAX = 70.0               # Pause new buys if 15m RSI > 70
-RSI_TRIM_LEVEL = 82.0            # Trim 50% of winner if 15m RSI > 82
 VWAP_BUFFER = 1.005              # Only buy intraday if price <= VWAP * 1.005
 LOG_FILE = "performance_log.csv"
 CHART_FILE = "equity_curve.png"
@@ -123,19 +105,6 @@ def get_historical_bars(data_client: StockHistoricalDataClient, symbols: list) -
                 if b.timestamp.astimezone(eastern).date() < today_et
             ]
     return result
-
-def compute_atr_stop(daily_bars: list) -> float:
-    """Computes trailing stop price = 14-day High - (2.5 * 14-day ATR)."""
-    if len(daily_bars) < ATR_WINDOW + 1:
-        return 0.0
-    recent = daily_bars[-(ATR_WINDOW + 1):]
-    true_ranges = [
-        max(recent[i].high - recent[i].low, abs(recent[i].high - recent[i - 1].close), abs(recent[i].low - recent[i - 1].close))
-        for i in range(1, len(recent))
-    ]
-    atr = sum(true_ranges) / ATR_WINDOW
-    peak_high = max(b.high for b in recent[1:])
-    return round(peak_high - (ATR_STOP_MULTIPLIER * atr), 2)
 
 def get_intraday_indicators(data_client: StockHistoricalDataClient, symbols: list) -> dict:
     """Computes 15-minute RSI(14) and today's session VWAP for active candidate symbols."""
@@ -305,99 +274,13 @@ def run_bot():
     for order in open_orders:
         trading_client.cancel_order_by_id(order.id)
 
-    # 3. Fetch Daily OHLCV Bars & Volatility Regime
+    # 3. Select targets using the shared rules in strategy.py
     daily_bars = get_historical_bars(data_client, ALL_SYMBOLS)
-    target_weights = {sym: 0.0 for sym in ALL_SYMBOLS}
-    stop_alerts = []
-
-    vixy_closes = [b.close for b in daily_bars.get(VOLATILITY_SYMBOL, [])]
-    vixy_live = get_latest_mid_price(data_client, VOLATILITY_SYMBOL)
-    if len(vixy_closes) >= 20 and vixy_live > (sum(vixy_closes[-20:]) / 20) * 1.20:
-        satellite_budget = SATELLITE_BASE_WEIGHT * 0.50
-        core_budget = 1.0 - satellite_budget
-        regime_note = "⚠️ HIGH VIXY SPIKE (Tech Risk Cut 50%)"
-    else:
-        satellite_budget = SATELLITE_BASE_WEIGHT
-        core_budget = CORE_TARGET_WEIGHT
-        regime_note = "✅ Normal Volatility"
-
-    mega_budget = satellite_budget * 0.50
-    scout_budget = satellite_budget * 0.50
-
-    # 4. v4.0 All-Weather Core Signal (70%)
-    voo_closes = [b.close for b in daily_bars.get(CORE_SYMBOL, [])]
-    if len(voo_closes) >= SMA_WINDOW and voo_closes[-1] > (sum(voo_closes[-SMA_WINDOW:]) / SMA_WINDOW):
-        target_weights[CORE_SYMBOL] = core_budget
-        core_status = f"VOO ({int(core_budget*100)}% Bull Trend)"
-    else:
-        haven_candidates = []
-        for h_sym in SAFE_HAVEN_SYMBOLS:
-            h_closes = [b.close for b in daily_bars.get(h_sym, [])]
-            if len(h_closes) >= MOMENTUM_WINDOW + 1:
-                h_mom = (h_closes[-1] - h_closes[-MOMENTUM_WINDOW]) / h_closes[-MOMENTUM_WINDOW]
-                if h_sym == "SHV":
-                    haven_candidates.append((h_mom, h_sym))
-                elif len(h_closes) >= HAVEN_SMA_WINDOW and h_closes[-1] > (sum(h_closes[-HAVEN_SMA_WINDOW:]) / HAVEN_SMA_WINDOW):
-                    haven_candidates.append((h_mom, h_sym))
-        haven_candidates.sort(reverse=True)
-        best_haven = haven_candidates[0][1] if haven_candidates else "SHV"
-        target_weights[best_haven] = core_budget
-        core_status = f"{best_haven} All-Weather Hedge ({int(core_budget*100)}% Defensive)"
-
-    # 5. Mega-Cap Momentum Selection (15%)
-    mega_scores = []
-    for sym in MEGA_SYMBOLS:
-        sym_bars = daily_bars.get(sym, [])
-        closes = [b.close for b in sym_bars]
-        if len(closes) >= SMA_WINDOW:
-            sma200 = sum(closes[-SMA_WINDOW:]) / SMA_WINDOW
-            last_price = closes[-1]
-            past_price = closes[-MOMENTUM_WINDOW]
-            atr_stop = compute_atr_stop(sym_bars)
-            live_price = get_latest_mid_price(data_client, sym)
-
-            if live_price > 0 and atr_stop > 0 and live_price < atr_stop:
-                stop_alerts.append(f"{sym} ATR stop (${live_price:.2f} < ${atr_stop:.2f})")
-                continue
-
-            if last_price > sma200 and past_price > 0:
-                mom_return = (last_price - past_price) / past_price
-                mega_scores.append((sym, mom_return))
-
-    mega_scores.sort(key=lambda x: x[1], reverse=True)
-    selected_megas = mega_scores[:TOP_N_MEGA]
-
-    # 6. Mid-Cap Breakout Scout Selection (15%: Price > $15, 5d Vol >= 1.2x 20d Vol, Above 50 SMA)
-    scout_scores = []
-    for sym in SCOUT_SYMBOLS:
-        sym_bars = daily_bars.get(sym, [])
-        closes = [b.close for b in sym_bars]
-        vols = [b.volume for b in sym_bars]
-        if len(closes) >= HAVEN_SMA_WINDOW and len(vols) >= 20:
-            sma50 = sum(closes[-HAVEN_SMA_WINDOW:]) / HAVEN_SMA_WINDOW
-            last_price = closes[-1]
-            past_price = closes[-MOMENTUM_WINDOW] if len(closes) >= MOMENTUM_WINDOW else closes[0]
-            vol5 = sum(vols[-5:]) / 5.0
-            vol20 = sum(vols[-20:]) / 20.0
-            atr_stop = compute_atr_stop(sym_bars)
-            live_price = get_latest_mid_price(data_client, sym)
-
-            if live_price > 0 and atr_stop > 0 and live_price < atr_stop:
-                continue
-
-            if (
-                last_price > 15.0
-                and last_price > sma50
-                and past_price > 0
-                and vol20 > 0
-                and (vol5 / vol20) >= 1.20
-            ):
-                mom_return = (last_price - past_price) / past_price
-                if mom_return > 0.05:
-                    scout_scores.append((sym, mom_return))
-
-    scout_scores.sort(key=lambda x: x[1], reverse=True)
-    selected_scouts = scout_scores[:TOP_N_SCOUT]
+    selection = select_targets(daily_bars, lambda sym: get_latest_mid_price(data_client, sym))
+    regime_note = selection["regime_note"]
+    core_status = selection["core_status"]
+    selected_megas = selection["megas"]
+    selected_scouts = selection["scouts"]
 
     # Fetch 15m Intraday Indicators only for selected candidates + active positions
     positions = trading_client.get_all_positions()
@@ -406,27 +289,7 @@ def run_bot():
     ))
     intraday = get_intraday_indicators(data_client, active_syms) if active_syms else {}
 
-    # Assign Mega-Cap Weights
-    if selected_megas:
-        shifted = [max(m, 0.01) + 0.15 for _, m in selected_megas]
-        tot = sum(shifted)
-        for (sym, _), sc in zip(selected_megas, shifted):
-            w = round(mega_budget * (sc / tot), 4)
-            if intraday.get(sym, {}).get("rsi", 50.0) > RSI_TRIM_LEVEL:
-                w = round(w * 0.50, 4)
-                stop_alerts.append(f"{sym} parabolic trim (15m RSI > {RSI_TRIM_LEVEL})")
-            target_weights[sym] += w
-
-    # Assign Mid-Cap Scout Weights
-    if selected_scouts:
-        shifted = [max(m, 0.01) + 0.15 for _, m in selected_scouts]
-        tot = sum(shifted)
-        for (sym, _), sc in zip(selected_scouts, shifted):
-            w = round(scout_budget * (sc / tot), 4)
-            if intraday.get(sym, {}).get("rsi", 50.0) > RSI_TRIM_LEVEL:
-                w = round(w * 0.50, 4)
-                stop_alerts.append(f"{sym} scout parabolic trim (15m RSI > {RSI_TRIM_LEVEL})")
-            target_weights[sym] += w
+    target_weights, stop_alerts = build_weights(selection, intraday)
 
     # 7. Read Current Positions & Execute Fractional Rebalance
     current_values = {sym: 0.0 for sym in ALL_SYMBOLS}
@@ -452,7 +315,7 @@ def run_bot():
         current_dollars = current_values[sym]
         diff_dollars = target_dollars - current_dollars
 
-        if abs(diff_dollars) / equity < REBALANCE_DRIFT_THRESHOLD and target_weights[sym] > 0:
+        if not needs_trade(target_weights[sym], current_dollars / equity):
             continue
 
         price = get_latest_mid_price(data_client, sym)
