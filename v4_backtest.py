@@ -111,6 +111,25 @@ def compute_metrics(equity):
     }
 
 
+def yearly_table(curves):
+    """Return and worst drop for each calendar year."""
+    names = {"All rules": "All rules", "No volume filter": "No vol filt", "Buy & hold VOO": "VOO"}
+    lines = ["Year  " + "".join(f"{n:>15}" for n in names.values())]
+    for year in sorted(set(curves["All rules"].index.year)):
+        row = f"{year}  "
+        for key in names:
+            curve = curves[key]
+            prior = curve[curve.index.year < year]
+            part = curve[curve.index.year == year]
+            if not prior.empty:
+                part = pd.concat([prior.iloc[-1:], part])
+            ret = (part.iloc[-1] / part.iloc[0] - 1) * 100
+            drop = ((part - part.cummax()) / part.cummax()).min() * 100
+            row += f"{ret:>7.1f}/{drop:>6.1f}%"
+        lines.append(row)
+    return "Return / worst drop by year\n" + "\n".join(lines)
+
+
 def save_chart(curves, filename=CHART_FILE):
     plt.style.use("dark_background")
     fig, ax = plt.subplots(figsize=(10, 5))
@@ -149,7 +168,7 @@ if __name__ == "__main__":
     for name, curve in curves.items():
         m = compute_metrics(curve)
         lines.append(f"{name:<18}{m['cagr']:>7.1f}%{m['sharpe']:>8.2f}{m['max_dd']:>7.1f}%")
-    table = "\n".join(lines)
+    table = "\n".join(lines) + "\n\n" + yearly_table(curves)
     print(table)
     save_chart(curves)
     send_to_discord(table)
