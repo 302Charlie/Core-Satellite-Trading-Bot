@@ -276,7 +276,11 @@ def run_bot():
 
     # 3. Select targets using the shared rules in strategy.py
     daily_bars = get_historical_bars(data_client, ALL_SYMBOLS)
-    selection = select_targets(daily_bars, lambda sym: get_latest_mid_price(data_client, sym))
+    selection = select_targets(
+        daily_bars,
+        lambda sym: get_latest_mid_price(data_client, sym),
+        {"volume_filter": False, "atr_stops": False},  # test version
+    )
     regime_note = selection["regime_note"]
     core_status = selection["core_status"]
     selected_megas = selection["megas"]
