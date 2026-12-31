@@ -1,19 +1,20 @@
-from datetime import datetime
-from zoneinfo import ZoneInfo
 import os
 import csv
+import time
+import math
 import requests
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from alpaca.trading.client import TradingClient
 from alpaca.trading.requests import LimitOrderRequest, GetOrdersRequest
 from alpaca.trading.enums import OrderSide, TimeInForce, QueryOrderStatus
 from alpaca.data.historical import StockHistoricalDataClient
-from alpaca.data.requests import StockBarsRequest, StockLatestQuoteRequest
+from alpaca.data.requests import StockBarsRequest, StockLatestTradeRequest
 from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
-from alpaca.data.enums import DataFeed
+from alpaca.data.enums import DataFeed, Adjustment
 
 # ==========================================
 # 1. CLOUD SECRETS & v4.5 CONFIGURATION
@@ -50,6 +51,7 @@ RSI_TRIM_LEVEL = 82.0            # Trim 50% of winner if 15m RSI > 82
 VWAP_BUFFER = 1.005              # Only buy intraday if price <= VWAP * 1.005
 LOG_FILE = "performance_log.csv"
 CHART_FILE = "equity_curve.png"
+PRICE_CACHE = {}
 
 def send_discord(message: str, image_path: str = None):
     """Sends a formatted update (and optional chart PNG) to Discord."""
@@ -99,7 +101,9 @@ def generate_equity_chart() -> str:
     return CHART_FILE
 
 def get_historical_bars(data_client: StockHistoricalDataClient, symbols: list) -> dict:
-    """Fetches ~340 calendar days of daily OHLCV bars in chunks using the free IEX feed."""
+    """Fetches ~340 calendar days of adjusted, completed daily bars from IEX."""
+    eastern = ZoneInfo("America/New_York")
+    today_et = datetime.now(eastern).date()
     start_date = datetime.now(timezone.utc) - timedelta(days=340)
     result = {}
     chunk_size = 15
@@ -109,11 +113,15 @@ def get_historical_bars(data_client: StockHistoricalDataClient, symbols: list) -
             symbol_or_symbols=chunk,
             timeframe=TimeFrame.Day,
             start=start_date,
-            feed=DataFeed.IEX
+            feed=DataFeed.IEX,
+            adjustment=Adjustment.ALL
         )
         bars = data_client.get_stock_bars(request_params)
         for sym in chunk:
-            result[sym] = list(bars.data.get(sym, []))
+            result[sym] = [
+                b for b in bars.data.get(sym, [])
+                if b.timestamp.astimezone(eastern).date() < today_et
+            ]
     return result
 
 def compute_atr_stop(daily_bars: list) -> float:
@@ -164,14 +172,23 @@ def get_intraday_indicators(data_client: StockHistoricalDataClient, symbols: lis
 
     return indicators
 
+def load_price_cache(data_client: StockHistoricalDataClient, symbols: list):
+    """Fetches the latest IEX trade for all symbols in one request."""
+    request = StockLatestTradeRequest(symbol_or_symbols=symbols, feed=DataFeed.IEX)
+    trades = data_client.get_stock_latest_trade(request)
+    PRICE_CACHE.clear()
+    for sym, trade in trades.items():
+        if trade.price > 0:
+            PRICE_CACHE[sym] = round(float(trade.price), 2)
+
 def get_latest_mid_price(data_client: StockHistoricalDataClient, symbol: str) -> float:
-    """Gets latest bid/ask midpoint (or fallback price) from IEX feed."""
-    quote_req = StockLatestQuoteRequest(symbol_or_symbols=[symbol], feed=DataFeed.IEX)
-    quotes = data_client.get_stock_latest_quote(quote_req)
-    q = quotes[symbol]
-    if q.bid_price > 0 and q.ask_price > 0:
-        return round((q.bid_price + q.ask_price) / 2, 2)
-    return round(q.ask_price or q.bid_price, 2)
+    """Returns the cached last trade price (name kept so callers still work)."""
+    if not PRICE_CACHE:
+        load_price_cache(data_client, ALL_SYMBOLS)
+    price = PRICE_CACHE.get(symbol, 0.0)
+    if price <= 0 and symbol in (CORE_SYMBOL, VOLATILITY_SYMBOL):
+        raise RuntimeError(f"No latest price for {symbol}")
+    return price
 
 def log_performance(equity: float, cash: float, voo_price: float, active_holdings: str) -> dict:
     """Appends daily equity and benchmark comparison to performance_log.csv."""
@@ -221,6 +238,41 @@ def log_performance(equity: float, cash: float, voo_price: float, active_holding
         writer.writerows(rows)
 
     return new_row
+
+def execute_orders(trading_client, sell_orders: list, buy_orders: list,
+                   fill_timeout: int = 60, poll_every: int = 5) -> list:
+    """Submits sells, waits for them, then sizes buys to the cash actually available."""
+    executed = []
+    for sym, qty, limit_price in sell_orders:
+        trading_client.submit_order(LimitOrderRequest(
+            symbol=sym, qty=qty, side=OrderSide.SELL,
+            time_in_force=TimeInForce.DAY, limit_price=limit_price))
+        executed.append(f"SELL {qty:g} {sym} @ ${limit_price:.2f}")
+
+    if sell_orders:
+        deadline = time.monotonic() + fill_timeout
+        while time.monotonic() < deadline:
+            open_orders = trading_client.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN))
+            if not any(o.side == OrderSide.SELL for o in open_orders):
+                break
+            time.sleep(poll_every)
+
+    if not buy_orders:
+        return executed
+
+    budget = max(float(trading_client.get_account().cash), 0.0) * 0.995
+    wanted = sum(qty * price for _, qty, price in buy_orders)
+    scale = min(1.0, budget / wanted) if wanted > 0 else 0.0
+
+    for sym, qty, limit_price in buy_orders:
+        qty = math.floor(qty * scale * 10000) / 10000
+        if qty < 0.01:
+            continue
+        trading_client.submit_order(LimitOrderRequest(
+            symbol=sym, qty=qty, side=OrderSide.BUY,
+            time_in_force=TimeInForce.DAY, limit_price=limit_price))
+        executed.append(f"BUY {qty:g} {sym} @ ${limit_price:.2f}")
+    return executed
 
 def run_bot():
     if not API_KEY or not SECRET_KEY:
@@ -384,7 +436,6 @@ def run_bot():
             current_values[pos.symbol] = float(pos.market_value)
             current_qtys[pos.symbol] = float(pos.qty)
 
-    executed_trades = []
     skipped_notes = []
     sell_orders = []
     buy_orders = []
@@ -437,27 +488,7 @@ def run_bot():
                 buy_orders.append((sym, qty, limit_price))
                 projected_cash -= qty * limit_price
 
-    for sym, qty, limit_price in sell_orders:
-        order_req = LimitOrderRequest(
-            symbol=sym,
-            qty=qty,
-            side=OrderSide.SELL,
-            time_in_force=TimeInForce.DAY,
-            limit_price=limit_price
-        )
-        trading_client.submit_order(order_req)
-        executed_trades.append(f"SELL {qty:g} {sym} @ ${limit_price:.2f}")
-
-    for sym, qty, limit_price in buy_orders:
-        order_req = LimitOrderRequest(
-            symbol=sym,
-            qty=qty,
-            side=OrderSide.BUY,
-            time_in_force=TimeInForce.DAY,
-            limit_price=limit_price
-        )
-        trading_client.submit_order(order_req)
-        executed_trades.append(f"BUY {qty:g} {sym} @ ${limit_price:.2f}")
+    executed_trades = execute_orders(trading_client, sell_orders, buy_orders)
 
     # 8. Log Performance & Send Discord Scorecard
     active_list = [f"{s} ({round(w * 100)}%)" for s, w in target_weights.items() if w > 0]
