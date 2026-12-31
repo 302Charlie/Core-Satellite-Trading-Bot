@@ -24,6 +24,7 @@ VARIANTS = {
     "No VIXY breaker": {"vixy_breaker": False},
     "No ATR stops": {"atr_stops": False},
     "No volume filter": {"volume_filter": False},
+    "Test version": {"volume_filter": False, "atr_stops": False},
     "No scouts": {"scouts": False},   # scout 15% stays in cash
 }
 
@@ -113,7 +114,7 @@ def compute_metrics(equity):
 
 def yearly_table(curves):
     """Return and worst drop for each calendar year."""
-    names = {"All rules": "All rules", "No volume filter": "No vol filt", "Buy & hold VOO": "VOO"}
+    names = {"All rules": "All rules", "No volume filter": "No vol filt", "Test version": "Test version", "Buy & hold VOO": "VOO"}
     lines = ["Year  " + "".join(f"{n:>15}" for n in names.values())]
     for year in sorted(set(curves["All rules"].index.year)):
         row = f"{year}  "
