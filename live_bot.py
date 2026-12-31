@@ -17,7 +17,7 @@ from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 from alpaca.data.enums import DataFeed, Adjustment
 from strategy import (
     ALL_SYMBOLS, CORE_SYMBOL, SAFE_HAVEN_SYMBOLS, VOLATILITY_SYMBOL,
-    RSI_TRIM_LEVEL, select_targets, build_weights, needs_trade,
+    RSI_TRIM_LEVEL, SMA_WINDOW, select_targets, build_weights, needs_trade,
 )
 
 # ==========================================
@@ -105,6 +105,12 @@ def get_historical_bars(data_client: StockHistoricalDataClient, symbols: list) -
                 if b.timestamp.astimezone(eastern).date() < today_et
             ]
     return result
+
+def check_data(daily_bars: dict):
+    """Stops the run if VOO history is too short to judge the trend."""
+    count = len(daily_bars.get(CORE_SYMBOL, []))
+    if count < SMA_WINDOW:
+        raise RuntimeError(f"Data guard: only {count} {CORE_SYMBOL} bars, need {SMA_WINDOW}. No new orders placed.")
 
 def get_intraday_indicators(data_client: StockHistoricalDataClient, symbols: list) -> dict:
     """Computes 15-minute RSI(14) and today's session VWAP for active candidate symbols."""
@@ -276,6 +282,7 @@ def run_bot():
 
     # 3. Select targets using the shared rules in strategy.py
     daily_bars = get_historical_bars(data_client, ALL_SYMBOLS)
+    check_data(daily_bars)
     selection = select_targets(
         daily_bars,
         lambda sym: get_latest_mid_price(data_client, sym),
@@ -308,8 +315,8 @@ def run_bot():
     buy_orders = []
     projected_cash = cash
 
-    now_utc = datetime.now(timezone.utc)
-    is_late_session = (now_utc.hour == 20 and now_utc.minute >= 30)
+    # Last 30 minutes of the session, including daylight saving and early closes
+    is_late_session = (clock.next_close - clock.timestamp) <= timedelta(minutes=30)
     core_and_havens = [CORE_SYMBOL] + SAFE_HAVEN_SYMBOLS
 
     for sym in ALL_SYMBOLS:
